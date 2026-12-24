@@ -77,7 +77,7 @@
   保活 ping、HTTP 服务字节一致/错 token 404/下载命令链/IP 挑选。
 
 ## 2.2 在线更新
-- 启动自动检查（可关）+ 底部「更新」/点版本号手动检查，拉 GitHub Releases
+- 启动自动检查（可关）+ 点右上角版本号手动检查（2.3 起去掉底部「更新」按钮，版本号点击区域加大），拉 GitHub Releases
   `releases/latest/download/update.json`（versionCode/versionName/apkUrl/sha256）。
 - 有新版弹窗确认后下载 APK，校验 sha256 + 包名 + 签名证书与当前版本一致，
   才拉起系统安装器覆盖升级；未授权「安装未知应用」会跳设置页。

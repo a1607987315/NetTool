@@ -70,7 +70,10 @@ public class MainActivity extends Activity {
         TextView title=tv("Telnet / ADB 工具",20,true); title.setSingleLine(true);
         titleRow.addView(title,new LinearLayout.LayoutParams(0,-2,1));
         TextView verTv=tv("v"+appVersion(),13,true); verTv.setSingleLine(true); verTv.setTextColor(BLUE);
-        verTv.setBackground(rounded(GREY,10)); verTv.setPadding(dp(8),dp(3),dp(8),dp(3));
+        verTv.setBackground(rounded(GREY,10)); verTv.setPadding(dp(14),dp(8),dp(14),dp(8));
+        verTv.setMinHeight(dp(40)); verTv.setGravity(Gravity.CENTER);
+        verTv.setContentDescription("版本号，点此检查更新");
+        if(Build.VERSION.SDK_INT>=26) verTv.setTooltipText("点此检查更新");
         verTv.setOnClickListener(new View.OnClickListener(){public void onClick(View v){updateDialog();}});
         titleRow.addView(verTv,new LinearLayout.LayoutParams(-2,-2));
         col.addView(titleRow);
@@ -168,7 +171,6 @@ public class MainActivity extends Activity {
             if(adbMode) sendCmd("logcat -d -t 200"); else append("[提示] logcat 在 ADB 页用\n");}}));
         addWeighted(row2,btn("装APK",new View.OnClickListener(){public void onClick(View v){installApkMenu();}}));
         addWeighted(row2,btn("ADB密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}));
-        addWeighted(row2,btn("更新",new View.OnClickListener(){public void onClick(View v){updateDialog();}}));
         addWeighted(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}));
         col.addView(row2,margins(new LinearLayout.LayoutParams(-1,dp(44)),6,0));
 
@@ -867,7 +869,7 @@ public class MainActivity extends Activity {
                 if(w==0) checkUpdate(true);
                 else{
                     prefs.edit().putBoolean("auto_update",!auto).apply();
-                    append("[更新] 自动检查已"+(!auto?"打开，启动时检查":"关闭，点「更新」手动检查")+"\n");
+                    append("[更新] 自动检查已"+(!auto?"打开，启动时检查":"关闭，点右上角版本号手动检查")+"\n");
                 }}}).show();
     }
     private void checkUpdate(final boolean manual){
@@ -948,7 +950,7 @@ public class MainActivity extends Activity {
     }
     private void launchInstall(File apk){
         if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
-            append("[更新] 需要允许 NetTool 安装未知应用，跳设置打开后重新点更新\n");
+            append("[更新] 需要允许 NetTool 安装未知应用，跳设置打开后重新点右上角版本号\n");
             try{
                 Intent i=new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:"+getPackageName()));
