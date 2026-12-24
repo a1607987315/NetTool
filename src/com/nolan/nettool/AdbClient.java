@@ -11,7 +11,10 @@ public final class AdbClient {
     public static final int CMD_CNXN=0x4e584e43, CMD_AUTH=0x48545541, CMD_OPEN=0x4e45504f,
         CMD_OKAY=0x59414b4f, CMD_CLSE=0x45534c43, CMD_WRTE=0x45545257;
     public static final int AUTH_TOKEN=1, AUTH_SIGNATURE=2, AUTH_RSAPUBLICKEY=3;
-    private static final int VERSION=0x01000001, MAXDATA=256*1024;
+    // 0x01000001 = A_VERSION_SKIP_CHECKSUM: peer then sends data_check=0.
+    // Old adbd (Android 4.4 boxes) expects classic version + real checksum.
+    private static final int VERSION=0x01000000, MAXDATA=4096;
+    private int peerMax=4096; public String lastHeaderHex="";
 
     public interface Listener { void onLog(String s); }
     private Socket socket; private InputStream in; private OutputStream out;
@@ -46,9 +49,13 @@ public final class AdbClient {
         if(len<0||len>4*1024*1024) throw new IOException("bad adb length "+len);
         m.data=readFully(len);
         int s=0; for(byte b:m.data)s+=(b&0xff);
-        if(s!=sum) throw new IOException("bad adb checksum");
+        lastHeaderHex=hex(h);
+        // Accept data_check=0 (skip-checksum peers) instead of failing.
+        if(s!=sum && sum!=0) throw new IOException("bad adb checksum hdr="+hex(h)+" calc="+s);
+        if(sum==0 && s!=0) log("[adb] peer data_check=0 (skip-checksum) hdr="+hex(h));
         return m;
     }
+    static String hex(byte[] b){StringBuilder sb=new StringBuilder();for(byte x:b)sb.append(String.format("%02x",x&0xff));return sb.toString();}
     private byte[] readFully(int n) throws IOException{
         byte[] b=new byte[n]; int off=0;
         while(off<n){int r=in.read(b,off,n-off); if(r<0)throw new EOFException("adb closed"); off+=r;}
@@ -70,7 +77,9 @@ public final class AdbClient {
         boolean sentKey=false;
         while(true){
             Msg m=readMsg();
+            log("[adb] hdr="+lastHeaderHex+" cmd="+Integer.toHexString(m.cmd)+" arg0="+m.arg0+" arg1="+m.arg1+" len="+m.data.length);
             if(m.cmd==CMD_CNXN){
+                if(m.arg1>0) peerMax=m.arg1;
                 banner=new String(m.data,"UTF-8");
                 connected=true; log("ADB 已连接: "+banner.trim()); return;
             } else if(m.cmd==CMD_AUTH && m.arg0==AUTH_TOKEN){
@@ -129,7 +138,7 @@ public final class AdbClient {
         ByteArrayOutputStream frame=new ByteArrayOutputStream();
         writeSyncHeader(frame,"SEND",pathBytes.length); frame.write(pathBytes);
         sendWrteWaitOkay(local,remote,frame.toByteArray());
-        byte[] buf=new byte[65536]; int r; long sent=0; int lastPct=-1;
+        byte[] buf=new byte[Math.max(1024,Math.min(65536,peerMax-8))]; int r; long sent=0; int lastPct=-1;
         while((r=src.read(buf))>0){
             ByteArrayOutputStream f=new ByteArrayOutputStream();
             writeSyncHeader(f,"DATA",r); f.write(buf,0,r);
