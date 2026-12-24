@@ -414,7 +414,7 @@ public class TestMain{
                         public void close(){try{cOut.close();}catch(Exception ignored){}
                             try{cIn.close();}catch(Exception ignored){}}});
                 }});
-            c4.connect("192.168.10.61",5555);
+            c4.connect("192.168.100.90",5555);
             assertTrue(c4.connected,"reconnect-test initial connected");
             String out4=c4.exec("id");
             assertTrue(out4.contains("uid=0"),"exec auto-reconnect+resend output: "+out4.trim());
@@ -454,17 +454,17 @@ public class TestMain{
                     }}); srv.setDaemon(true); srv.start();
                     return new AdbClient.Conn(cIn,cOut,null);
                 }});
-            c5.connect("192.168.10.61",5555);
+            c5.connect("192.168.100.90",5555);
             String out5=c5.exec("getprop ro.product.model");
             assertTrue(out5.contains("MBAO2V2")&&connCount[0]==2,"CLSE-before-OKAY reconnect resend: "+out5.trim());
             c5.close();
         }
         // --- HttpPush: command, scoring, ok-check, serve via pipes ---
         {
-            String dlCmd=HttpPush.downloadCommand("http://192.168.10.98:12345/ab12/app.apk","/data/local/tmp/app.apk");
-            assertTrue(dlCmd.contains("busybox wget -O '/data/local/tmp/app.apk' 'http://192.168.10.98:12345/ab12/app.apk'"),"http dl cmd busybox first");
+            String dlCmd=HttpPush.downloadCommand("http://192.168.100.90:12345/ab12/app.apk","/data/local/tmp/app.apk");
+            assertTrue(dlCmd.contains("busybox wget -O '/data/local/tmp/app.apk' 'http://192.168.100.90:12345/ab12/app.apk'"),"http dl cmd busybox first");
             assertTrue(dlCmd.contains("|| wget -O")&&dlCmd.contains("|| curl -L -o")&&dlCmd.contains("[dl-exit:$?]"),"http dl cmd fallbacks");
-            assertTrue(HttpPush.scoreIp("wlan0","192.168.10.98")>HttpPush.scoreIp("rmnet0","10.0.0.2"),"http ip score wlan>cellular");
+            assertTrue(HttpPush.scoreIp("wlan0","192.168.100.90")>HttpPush.scoreIp("rmnet0","10.0.0.2"),"http ip score wlan>cellular");
             assertTrue(HttpPush.scoreIp("wlan0","169.254.1.2")<0,"http ip link-local rejected");
             assertTrue(HttpPush.downloadOk("[dl-exit:0]",12345,""),"http dl ok exit0");
             assertTrue(HttpPush.downloadOk("",12345,"-rw-r--r-- 12345 app.apk"),"http dl ok size match");
