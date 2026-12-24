@@ -41,9 +41,13 @@ public final class ApkInstall {
         return n.length()==0?"nettool.apk":n;
     }
 
-    /** Safe remote tmp destination derived from local file name. */
+    /** Safe ASCII-only remote tmp destination (old adbd sync chokes on UTF-8 names). */
     public static String remoteTmpPath(String localPath){
-        String n=fileName(localPath).replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fff]","_");
+        String raw=fileName(localPath);
+        String n=raw.replaceAll("[^A-Za-z0-9._-]","_").replaceAll("_+","_");
+        if(n.startsWith("_")||n.startsWith(".")) n="nettool"+n;
+        if(n.replaceAll("[^A-Za-z0-9]","").length()<4)
+            n="nettool-"+Integer.toHexString(raw.hashCode()&0xffff)+".apk";
         if(!n.toLowerCase(Locale.US).endsWith(".apk")) n=n+".apk";
         return "/data/local/tmp/"+n;
     }

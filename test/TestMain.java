@@ -209,7 +209,7 @@ public class TestMain{
         assertTrue(ApkInstall.validate("Download/a.apk")!=null,"apk validate relative rejected");
         assertTrue(ApkInstall.validate("/sdcard/Download/a.zip")!=null,"apk validate non-apk rejected");
         assertTrue(ApkInstall.validate("/sdcard/a.apk\nrm -rf /")!=null,"apk validate newline rejected");
-        assertTrue(ApkInstall.remoteTmpPath("/sdcard/Download/my app (1).apk").equals("/data/local/tmp/my_app__1_.apk"),"apk remote tmp sanitize: "+ApkInstall.remoteTmpPath("/sdcard/Download/my app (1).apk"));
+        assertTrue(ApkInstall.remoteTmpPath("/sdcard/Download/my app (1).apk").equals("/data/local/tmp/my_app_1_.apk"),"apk remote tmp sanitize: "+ApkInstall.remoteTmpPath("/sdcard/Download/my app (1).apk"));
         assertTrue(ApkInstall.pmInstallCommand("/data/local/tmp/a.apk").equals("pm install -r '/data/local/tmp/a.apk' 2>&1; echo [pm-exit:$?]"),"pm command");
         String trickyPath="/data/local/tmp/it's.apk";
         String pmCmd=ApkInstall.pmInstallCommand(trickyPath);
@@ -246,6 +246,128 @@ public class TestMain{
         assertTrue(new PortProbe.Result(5555,PortProbe.Kind.ADB_AUTH,"",12).line().contains("需盒子授权"),"probe label adb auth");
         assertTrue(new PortProbe.Result(23,PortProbe.Kind.SILENT,"",12).line().contains("无回显"),"probe label silent fake");
         assertTrue(PortProbe.snippet("login: \r\n".getBytes("UTF-8")).equals("login:"),"probe snippet");
+
+        // --- ADB sync push: old adbd (maxdata 4096), sync OK ---
+        {
+            final byte[] fileData=new byte[52000]; new Random(7).nextBytes(fileData);
+            final ByteArrayOutputStream received=new ByteArrayOutputStream();
+            final String[] slog=new String[1];
+            final PipedInputStream sIn=new PipedInputStream(262144); final PipedOutputStream cOut=new PipedOutputStream(sIn);
+            final PipedInputStream cIn=new PipedInputStream(262144); final PipedOutputStream sOut=new PipedOutputStream(cIn);
+            Thread srv2=new Thread(new Runnable(){public void run(){
+                try{
+                    Object[] m=readMsg(sIn); // CNXN
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000000,4096,"device::ro.product.model=OldBox\0".getBytes("UTF-8")));sOut.flush();
+                    m=readMsg(sIn); // OPEN sync:
+                    assertTrue(new String((byte[])m[3],"UTF-8").startsWith("sync:"),"sync open dest");
+                    int local=(Integer)m[1];
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,9,local,null));sOut.flush();
+                    ByteArrayOutputStream syncBuf=new ByteArrayOutputStream();
+                    boolean done=false;
+                    while(!done){
+                        m=readMsg(sIn);
+                        if((Integer)m[0]==AdbClient.CMD_WRTE){
+                            byte[] d=(byte[])m[3];
+                            assertTrue(d.length<=4096,"sync WRTE <=4096 ("+d.length+")");
+                            syncBuf.write(d);
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,9,local,null));sOut.flush();
+                            // parse frames
+                            byte[] all=syncBuf.toByteArray(); int off=0;
+                            while(all.length-off>=8){
+                                String id=new String(all,off,4,"UTF-8");
+                                int len=(all[off+4]&0xff)|((all[off+5]&0xff)<<8)|((all[off+6]&0xff)<<16)|((all[off+7]&0xff)<<24);
+                                if(id.equals("DONE")){ done=true; off+=8; break; }
+                                if(all.length-off<8+len) break;
+                                if(id.equals("SEND")){
+                                    String sp=new String(all,off+8,len,"UTF-8");
+                                    assertTrue(sp.equals("/data/local/tmp/NetTool.apk,33188"),"sync SEND path,mode: "+sp);
+                                } else if(id.equals("DATA")){
+                                    assertTrue(len<=4088,"sync DATA chunk <=4088 ("+len+")");
+                                    received.write(all,off+8,len);
+                                }
+                                off+=8+len;
+                            }
+                            syncBuf.reset(); if(off<all.length) syncBuf.write(all,off,all.length-off);
+                        } else if((Integer)m[0]==AdbClient.CMD_CLSE){ break; }
+                    }
+                    byte[] ok=new byte[8]; System.arraycopy("OKAY".getBytes("UTF-8"),0,ok,0,4);
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,9,local,ok));sOut.flush();
+                    try{ readMsg(sIn); readMsg(sIn); }catch(Exception ignored){}
+                    slog[0]="done";
+                }catch(Throwable e){e.printStackTrace();slog[0]="fail:"+e;}
+            }}); srv2.start();
+            AdbClient c2=new AdbClient(kp,new AdbClient.Listener(){public void onLog(String x){System.out.println("[sync] "+x);}});
+            c2.connectStreams(cIn,cOut);
+            c2.push(new ByteArrayInputStream(fileData),"/data/local/tmp/NetTool.apk",fileData.length);
+            srv2.join(10000);
+            assertTrue("done".equals(slog[0]),"mock sync server completed: "+slog[0]);
+            assertTrue(Arrays.equals(received.toByteArray(),fileData),"sync received bytes identical "+received.size());
+            c2.close();
+        }
+        // --- ADB sync FAIL -> shell cat fallback ---
+        {
+            final byte[] fileData=new byte[20000]; new Random(9).nextBytes(fileData);
+            final ByteArrayOutputStream received=new ByteArrayOutputStream();
+            final String[] slog=new String[1];
+            final PipedInputStream sIn=new PipedInputStream(262144); final PipedOutputStream cOut=new PipedOutputStream(sIn);
+            final PipedInputStream cIn=new PipedInputStream(262144); final PipedOutputStream sOut=new PipedOutputStream(cIn);
+            Thread srv3=new Thread(new Runnable(){public void run(){
+                try{
+                    Object[] m=readMsg(sIn);
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000000,4096,"device::ro.product.model=OldBox\0".getBytes("UTF-8")));sOut.flush();
+                    // OPEN sync -> OKAY, then SEND WRTE -> FAIL + CLSE
+                    m=readMsg(sIn); int local=(Integer)m[1];
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,9,local,null));sOut.flush();
+                    m=readMsg(sIn); // SEND
+                    String reason="Permission denied";
+                    ByteArrayOutputStream fb=new ByteArrayOutputStream();
+                    fb.write("FAIL".getBytes("UTF-8"));
+                    fb.write(reason.length());fb.write(0);fb.write(0);fb.write(0);
+                    fb.write(reason.getBytes("UTF-8"));
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,9,local,fb.toByteArray()));sOut.flush();
+                    // client acks FAIL, sends CLSE (from catch)
+                    m=readMsg(sIn); // OKAY ack
+                    m=readMsg(sIn); // CLSE
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,9,local,null));sOut.flush();
+                    // OPEN shell:cat
+                    m=readMsg(sIn);
+                    String dest=new String((byte[])m[3],"UTF-8");
+                    assertTrue(dest.startsWith("shell:cat > '/data/local/tmp/"),"fallback shell cat dest: "+dest.trim());
+                    int local2=(Integer)m[1];
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,10,local2,null));sOut.flush();
+                    while(true){
+                        m=readMsg(sIn);
+                        if((Integer)m[0]==AdbClient.CMD_WRTE){
+                            byte[] d=(byte[])m[3];
+                            assertTrue(d.length<=4096,"shell WRTE <=4096");
+                            received.write(d);
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,10,local2,null));sOut.flush();
+                        } else if((Integer)m[0]==AdbClient.CMD_CLSE) break;
+                    }
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,10,local2,null));sOut.flush();
+                    // exec ls -l
+                    m=readMsg(sIn);
+                    String dest2=new String((byte[])m[3],"UTF-8");
+                    assertTrue(dest2.contains("ls -l"),"fallback verify ls: "+dest2.trim());
+                    int local3=(Integer)m[1];
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,11,local3,null));sOut.flush();
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,11,local3,("-rw-r--r-- 1 root root "+fileData.length+" file.apk\n").getBytes("UTF-8")));sOut.flush();
+                    m=readMsg(sIn); // ack
+                    sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,11,local3,null));sOut.flush();
+                    slog[0]="done";
+                }catch(Throwable e){e.printStackTrace();slog[0]="fail:"+e;}
+            }}); srv3.start();
+            AdbClient c3=new AdbClient(kp,new AdbClient.Listener(){public void onLog(String x){System.out.println("[fallback] "+x);}});
+            c3.connectStreams(cIn,cOut);
+            String remote=ApkInstall.remoteTmpPath("/sdcard/Download/野草助手-v2.5.21.apk");
+            assertTrue(remote.matches("/data/local/tmp/[A-Za-z0-9._-]+"),"remote tmp ASCII only: "+remote);
+            c3.push(new ByteArrayInputStream(fileData),remote,fileData.length);
+            srv3.join(10000);
+            assertTrue("done".equals(slog[0]),"mock fallback server completed: "+slog[0]);
+            assertTrue(Arrays.equals(received.toByteArray(),fileData),"fallback received bytes identical "+received.size());
+            c3.close();
+        }
+        assertTrue(ApkInstall.remoteTmpPath("/sdcard/Download/NetTool.apk").equals("/data/local/tmp/NetTool.apk"),"remote tmp plain name kept");
         System.out.println("ALL TESTS PASSED");
     }
 }

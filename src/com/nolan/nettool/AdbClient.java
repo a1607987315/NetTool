@@ -15,6 +15,7 @@ public final class AdbClient {
     // Old adbd (Android 4.4 boxes) expects classic version + real checksum.
     private static final int VERSION=0x01000000, MAXDATA=4096;
     private int peerMax=4096; public String lastHeaderHex="";
+    private String host; private int port;
 
     public interface Listener { void onLog(String s); }
     private Socket socket; private InputStream in; private OutputStream out;
@@ -63,6 +64,7 @@ public final class AdbClient {
     }
 
     public void connect(String host,int port) throws Exception{
+        this.host=host; this.port=port;
         socket=new Socket(); socket.connect(new InetSocketAddress(host,port),8000);
         socket.setSoTimeout(30000); socket.setTcpNoDelay(true);
         in=socket.getInputStream(); out=socket.getOutputStream();
@@ -111,6 +113,7 @@ public final class AdbClient {
         StringBuilder sb=new StringBuilder(); int remote=0;
         while(true){
             Msg m=readMsg();
+            if(m.arg1!=local) continue;
             if(m.cmd==CMD_OKAY){ remote=m.arg0; }
             else if(m.cmd==CMD_WRTE){
                 remote=m.arg0;
@@ -124,51 +127,131 @@ public final class AdbClient {
         return sb.toString();
     }
 
-    /** Push a stream to remote path via sync: protocol. Blocking. */
+    /** Push a stream to remote path. Tries sync:, falls back to shell cat. Blocking. */
     public void push(InputStream src,String remotePath,long total) throws Exception{
         if(!connected) throw new IOException("not connected");
+        byte[] buffered=null;
+        if(total>0 && total<=128L*1024*1024){
+            ByteArrayOutputStream bos=new ByteArrayOutputStream((int)total);
+            byte[] b=new byte[65536]; int r;
+            while((r=src.read(b))>0) bos.write(b,0,r);
+            buffered=bos.toByteArray();
+        }
+        try{
+            syncPush(buffered!=null?new ByteArrayInputStream(buffered):src,remotePath,total);
+            return;
+        }catch(Exception e){
+            log("[push] sync 失败: "+e.getMessage());
+            if(buffered==null) throw e;
+            log("[push] 改走 shell cat 推送…");
+            if(host!=null && (!connected || socket==null || socket.isClosed())){
+                log("[push] 连接已断，重新连接 "+host+":"+port+"…");
+                connect(host,port);
+            }
+            shellPush(buffered,remotePath);
+        }
+    }
+
+    private int chunkSize(){ return Math.max(512,Math.min(4096,peerMax))-8; }
+
+    private void syncPush(InputStream src,String remotePath,long total) throws Exception{
         int local=nextLocalId++;
         send(CMD_OPEN,local,0,"sync:\0".getBytes("UTF-8"));
         int remote=0; boolean opened=false;
-        // wait OKAY for open
-        while(!opened){ Msg m=readMsg(); if(m.cmd==CMD_OKAY){remote=m.arg0;opened=true;}
+        while(!opened){ Msg m=readMsg(); if(m.arg1!=local) continue;
+            if(m.cmd==CMD_OKAY){remote=m.arg0;opened=true;}
             else if(m.cmd==CMD_CLSE) throw new IOException("sync open refused"); }
-        // SEND frame
         byte[] pathBytes=(remotePath+",33188").getBytes("UTF-8"); // 0100644
         ByteArrayOutputStream frame=new ByteArrayOutputStream();
         writeSyncHeader(frame,"SEND",pathBytes.length); frame.write(pathBytes);
-        sendWrteWaitOkay(local,remote,frame.toByteArray());
-        byte[] buf=new byte[Math.max(1024,Math.min(65536,peerMax-8))]; int r; long sent=0; int lastPct=-1;
+        SyncWait w=new SyncWait(local,remote);
+        long sent=0; ByteArrayOutputStream result=new ByteArrayOutputStream();
+        try{
+        w.sendWait(frame.toByteArray());
+        byte[] buf=new byte[chunkSize()]; int r; int lastPct=-1;
         while((r=src.read(buf))>0){
             ByteArrayOutputStream f=new ByteArrayOutputStream();
             writeSyncHeader(f,"DATA",r); f.write(buf,0,r);
-            sendWrteWaitOkay(local,remote,f.toByteArray());
+            w.sendWait(f.toByteArray());
             sent+=r; if(total>0){int pct=(int)(sent*100/total); if(pct!=lastPct&&(pct%5==0||pct==100)){lastPct=pct; log("上传 "+pct+"% ("+(sent/1024)+"/"+(total/1024)+"KB)");}}
         }
         ByteArrayOutputStream done=new ByteArrayOutputStream();
         writeSyncHeader(done,"DONE",(int)(System.currentTimeMillis()/1000));
         send(CMD_WRTE,local,remote,done.toByteArray());
-        // read sync result inside WRTE payloads, acking each
-        StringBuilder result=new StringBuilder();
+        // read sync result frames (OKAY/FAIL) inside WRTE payloads, acking each
         while(true){
             Msg m=readMsg();
-            if(m.cmd==CMD_WRTE){ result.append(new String(m.data,"UTF-8")); send(CMD_OKAY,local,remote,null);
-                if(result.length()>=4) break; }
+            if(m.cmd==CMD_WRTE){ result.write(m.data); send(CMD_OKAY,local,remote,null);
+                String fail=syncFail(result.toByteArray());
+                if(fail!=null) throw new IOException("sync FAIL: "+fail);
+                if(result.size()>=8 && new String(result.toByteArray(),0,4,"UTF-8").equals("OKAY")) break; }
             else if(m.cmd==CMD_OKAY){ /* ack of DONE */ }
             else if(m.cmd==CMD_CLSE) break;
         }
+        }catch(Exception e){ try{send(CMD_CLSE,local,remote,null);}catch(Exception ignored){} throw e; }
         try{send(CMD_CLSE,local,remote,null);}catch(Exception ignored){}
-        String res=result.toString();
-        if(res.startsWith("FAIL")) throw new IOException("push failed: "+res);
-        log("上传完成: "+remotePath+" ("+sent+" bytes) "+res.trim());
+        if(result.size()<4) throw new IOException("sync 无结果 (连接被关)");
+        log("上传完成(sync): "+remotePath+" ("+sent+" bytes)");
     }
-    private void sendWrteWaitOkay(int local,int remote,byte[] data) throws Exception{
-        send(CMD_WRTE,local,remote,data);
-        while(true){ Msg m=readMsg();
-            if(m.cmd==CMD_OKAY) return;
-            if(m.cmd==CMD_CLSE) throw new IOException("stream closed during push");
-            if(m.cmd==CMD_WRTE) send(CMD_OKAY,local,remote,null);
+
+    /** Returns FAIL message if accumulated sync frames contain FAIL, else null. */
+    static String syncFail(byte[] data){
+        try{
+            if(data.length>=8 && new String(data,0,4,"UTF-8").equals("FAIL")){
+                int len=(data[4]&0xff)|((data[5]&0xff)<<8)|((data[6]&0xff)<<16)|((data[7]&0xff)<<24);
+                int n=Math.min(len,data.length-8);
+                return n>0?new String(data,8,n,"UTF-8"):"(no reason)";
+            }
+        }catch(Exception ignored){}
+        return null;
+    }
+
+    private final class SyncWait{
+        final int local,remote; final ByteArrayOutputStream inbound=new ByteArrayOutputStream();
+        SyncWait(int l,int r){local=l;remote=r;}
+        void sendWait(byte[] data) throws Exception{
+            send(CMD_WRTE,local,remote,data);
+            while(true){ Msg m=readMsg();
+                if(m.cmd==CMD_OKAY) return;
+                if(m.cmd==CMD_CLSE) throw new IOException("stream closed during push"+failSuffix());
+                if(m.cmd==CMD_WRTE){ inbound.write(m.data); send(CMD_OKAY,local,remote,null);
+                    String fail=syncFail(inbound.toByteArray());
+                    if(fail!=null) throw new IOException("sync FAIL: "+fail); }
+            }
         }
+        String failSuffix(){ String f=syncFail(inbound.toByteArray()); return f!=null?(" FAIL: "+f):""; }
+    }
+
+    /** Fallback: stream bytes into `cat > path` shell. Works when sync: is refused. */
+    private void shellPush(byte[] data,String remotePath) throws Exception{
+        int local=nextLocalId++;
+        String cmd="shell:cat > '"+remotePath.replace("'","'\\''")+"'\0";
+        send(CMD_OPEN,local,0,cmd.getBytes("UTF-8"));
+        int remote=0; boolean opened=false;
+        while(!opened){ Msg m=readMsg(); if(m.arg1!=local) continue;
+            if(m.cmd==CMD_OKAY){remote=m.arg0;opened=true;}
+            else if(m.cmd==CMD_CLSE) throw new IOException("shell open refused"); }
+        int chunk=Math.max(512,Math.min(4096,peerMax));
+        long sent=0; int lastPct=-1;
+        for(int off=0;off<data.length;off+=chunk){
+            int n=Math.min(chunk,data.length-off);
+            byte[] part=new byte[n]; System.arraycopy(data,off,part,0,n);
+            send(CMD_WRTE,local,remote,part);
+            while(true){ Msg m=readMsg();
+                if(m.cmd==CMD_OKAY) break;
+                if(m.cmd==CMD_CLSE) throw new IOException("shell stream closed during push");
+                if(m.cmd==CMD_WRTE) send(CMD_OKAY,local,remote,null); }
+            sent+=n; int pct=(int)(sent*100/Math.max(1,data.length));
+            if(pct!=lastPct&&(pct%10==0||pct==100)){lastPct=pct; log("上传(shell) "+pct+"%");}
+        }
+        send(CMD_CLSE,local,remote,null);
+        // drain until peer CLSE
+        try{ while(true){ Msg m=readMsg(); if(m.cmd==CMD_CLSE) break;
+            if(m.cmd==CMD_WRTE) send(CMD_OKAY,local,remote,null); } }catch(Exception ignored){}
+        String ls=exec("ls -l '"+remotePath.replace("'","'\\''")+"' 2>&1");
+        log("上传完成(shell): "+remotePath+" ("+data.length+" bytes) "+ls.trim());
+        if(!ls.contains(String.valueOf(data.length)))
+            throw new IOException("shell 推送后大小校验失败: "+ls.trim());
     }
     private static void writeSyncHeader(ByteArrayOutputStream o,String id,int len) throws IOException{
         o.write(id.getBytes("UTF-8"));
