@@ -1,0 +1,251 @@
+import com.nolan.nettool.*;
+import java.io.*; import java.net.*; import java.nio.*; import java.security.*; import java.util.*;
+import javax.crypto.Cipher;
+
+public class TestMain{
+    static void assertTrue(boolean c,String m){ if(!c) throw new AssertionError(m); System.out.println("OK "+m); }
+    static byte[] readAll(InputStream in)throws Exception{ByteArrayOutputStream o=new ByteArrayOutputStream();byte[]b=new byte[4096];int r;while((r=in.read(b))>0)o.write(b,0,r);return o.toByteArray();}
+    static byte[] readFully(InputStream in,int n)throws Exception{byte[]b=new byte[n];int o=0;while(o<n){int r=in.read(b,o,n-o);if(r<0)throw new EOFException();o+=r;}return b;}
+    static Object[] readMsg(InputStream in)throws Exception{
+        ByteBuffer h=ByteBuffer.wrap(readFully(in,24));h.order(ByteOrder.LITTLE_ENDIAN);
+        int cmd=h.getInt(),a0=h.getInt(),a1=h.getInt(),len=h.getInt();h.getInt();h.getInt();
+        return new Object[]{cmd,a0,a1,readFully(in,len)};
+    }
+    public static void main(String[] a)throws Exception{
+        // --- Telnet IAC filter ---
+        TelnetClient.IacFilter f=new TelnetClient.IacFilter();
+        byte[] in=new byte[]{(byte)255,(byte)253,1,'h','i',(byte)255,(byte)251,3,(byte)255,(byte)250,1,2,(byte)255,(byte)240,'!'};
+        byte[] clean=f.feed(in,0,in.length);
+        assertTrue(new String(clean,"UTF-8").equals("hi!"),"telnet IAC strip -> hi!");
+        assertTrue(f.replies.size()==6,"telnet IAC replies WONT/DONT ("+f.replies.size()+" bytes)");
+
+        // --- ADB mock server ---
+        KeyPairGenerator g=KeyPairGenerator.getInstance("RSA");g.initialize(2048);
+        final KeyPair kp=g.generateKeyPair();
+        final PipedInputStream srvIn=new PipedInputStream(65536); final PipedOutputStream cliOut=new PipedOutputStream(srvIn);
+        final PipedInputStream cliIn=new PipedInputStream(65536); final PipedOutputStream srvOut=new PipedOutputStream(cliIn);
+        final String[] serverLog=new String[1];
+        Thread srv=new Thread(new Runnable(){public void run(){
+            try{
+                InputStream in=srvIn; OutputStream out=srvOut;
+                Object[] m=readMsg(in);
+                assertTrue((Integer)m[0]==AdbClient.CMD_CNXN,"server got CNXN");
+                // send AUTH token
+                byte[] token=new byte[20]; new Random(42).nextBytes(token);
+                out.write(AdbClient.buildMessage(AdbClient.CMD_AUTH,1,0,token));out.flush();
+                m=readMsg(in);
+                assertTrue((Integer)m[0]==AdbClient.CMD_AUTH&&(Integer)m[1]==2,"server got AUTH signature");
+                // verify signature decrypts to DigestInfo+token
+                Cipher c=Cipher.getInstance("RSA/ECB/PKCS1Padding");
+                c.init(Cipher.DECRYPT_MODE,kp.getPublic());
+                byte[] dec=c.doFinal((byte[])m[3]);
+                assertTrue(dec.length==35&&dec[14]==0x14,"signature DigestInfo prefix");
+                assertTrue(Arrays.equals(Arrays.copyOfRange(dec,15,35),token),"signature token matches");
+                // reject signature -> client should send public key
+                out.write(AdbClient.buildMessage(AdbClient.CMD_AUTH,1,0,token));out.flush();
+                m=readMsg(in);
+                assertTrue((Integer)m[1]==3,"server got AUTH public key");
+                String payload=new String((byte[])m[3],"UTF-8");
+                assertTrue(payload.contains("nettool@nolan"),"public key payload name");
+                String b64=payload.split(" ")[0];
+                byte[] blob=Base64.getDecoder().decode(b64);
+                assertTrue(blob.length==524,"android pubkey blob 524 bytes");
+                // accept
+                out.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000001,262144,"device::ro.product.model=MockBox\0".getBytes("UTF-8")));out.flush();
+                // shell exec
+                m=readMsg(in);
+                assertTrue((Integer)m[0]==AdbClient.CMD_OPEN,"server got OPEN shell");
+                String dest=new String((byte[])m[3],"UTF-8");
+                assertTrue(dest.startsWith("shell:id"),"shell destination: "+dest.trim());
+                int local=(Integer)m[1];
+                out.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,7,local,null));out.flush();
+                out.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,7,local,"uid=0(root)\n".getBytes("UTF-8")));out.flush();
+                m=readMsg(in); assertTrue((Integer)m[0]==AdbClient.CMD_OKAY,"client acked WRTE");
+                out.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,7,local,null));out.flush();
+                serverLog[0]="done";
+            }catch(Throwable e){e.printStackTrace();serverLog[0]="fail:"+e;}
+        }}); srv.start();
+
+        AdbClient client=new AdbClient(kp,new AdbClient.Listener(){public void onLog(String s){System.out.println("[client] "+s);}});
+        client.connectStreams(cliIn,cliOut);
+        assertTrue(client.connected&&client.banner.contains("MockBox"),"client CNXN banner");
+        String out=client.exec("id");
+        assertTrue(out.contains("uid=0"),"shell output: "+out.trim());
+        client.close(); srv.join(5000);
+        assertTrue("done".equals(serverLog[0]),"mock adb server completed");
+
+        // --- Telnet live socket ---
+        final PipedInputStream tSrvIn=new PipedInputStream(65536); final PipedOutputStream tCliOut=new PipedOutputStream(tSrvIn);
+        final PipedInputStream tCliIn=new PipedInputStream(65536); final PipedOutputStream tSrvOut=new PipedOutputStream(tCliIn);
+        Thread tsrv=new Thread(new Runnable(){public void run(){
+            try{OutputStream o=tSrvOut;InputStream i=tSrvIn;
+                o.write(new byte[]{(byte)255,(byte)253,1});o.write("login: ".getBytes("UTF-8"));o.flush();
+                byte[] buf=new byte[64];int r=i.read(buf); // negotiation reply + maybe cmd
+                o.write("welcome\r\n".getBytes("UTF-8"));o.flush();
+                Thread.sleep(300);o.close();
+            }catch(Exception e){e.printStackTrace();}
+        }});tsrv.start();
+        final StringBuilder got=new StringBuilder();
+        TelnetClient tc=new TelnetClient(new TelnetClient.Listener(){
+            public void onData(String s){synchronized(got){got.append(s);}}
+            public void onClosed(String w){}});
+        tc.start(tCliIn,tCliOut);
+        Thread.sleep(200); tc.send("root\r\n"); Thread.sleep(600);
+        synchronized(got){assertTrue(got.toString().contains("login:")&&got.toString().contains("welcome"),"telnet live data: "+got.toString().replace("\r","").replace("\n","|"));}
+        tc.close();
+
+        // --- Telnet verify: silent peer must NOT report connected ---
+        {
+            final PipedInputStream sIn=new PipedInputStream(65536); final PipedOutputStream cOut=new PipedOutputStream(sIn);
+            final PipedInputStream cIn=new PipedInputStream(65536); final PipedOutputStream sOut=new PipedOutputStream(cIn);
+            final StringBuilder probe=new StringBuilder();
+            Thread silent=new Thread(new Runnable(){public void run(){
+                try{byte[] b=new byte[64];int r;while((r=sIn.read(b))>0){synchronized(probe){probe.append(new String(b,0,r,"UTF-8"));}}}catch(Exception ignored){}
+            }}); silent.setDaemon(true); silent.start();
+            TelnetClient tc2=new TelnetClient(new TelnetClient.Listener(){
+                public void onData(String s){} public void onClosed(String w){}});
+            long t0=System.currentTimeMillis(); String err=null;
+            try{ tc2.connectVerified(cIn,cOut,300,300); }catch(Exception e){ err=e.getMessage(); }
+            long dt=System.currentTimeMillis()-t0;
+            assertTrue(err!=null&&err.contains("端口无响应"),"silent telnet fails verify: "+err);
+            assertTrue(!tc2.isConnected()&&!tc2.verified,"silent telnet not connected");
+            assertTrue(dt>=550&&dt<3000,"verify waited first+probe ("+dt+"ms)");
+            Thread.sleep(100);
+            synchronized(probe){assertTrue(probe.toString().contains("\r\n"),"probe newline sent");}
+            try{sOut.close();}catch(Exception ignored){}
+        }
+        // --- Telnet verify: data only after probe -> connected ---
+        {
+            final PipedInputStream sIn=new PipedInputStream(65536); final PipedOutputStream cOut=new PipedOutputStream(sIn);
+            final PipedInputStream cIn=new PipedInputStream(65536); final PipedOutputStream sOut=new PipedOutputStream(cIn);
+            Thread lazy=new Thread(new Runnable(){public void run(){
+                try{byte[] b=new byte[64];int r=sIn.read(b); // wait probe
+                    if(r>0){sOut.write("login: ".getBytes("UTF-8"));sOut.flush();}
+                    Thread.sleep(500);sOut.close();}catch(Exception ignored){}
+            }}); lazy.setDaemon(true); lazy.start();
+            final StringBuilder got2=new StringBuilder();
+            TelnetClient tc3=new TelnetClient(new TelnetClient.Listener(){
+                public void onData(String s){synchronized(got2){got2.append(s);}} public void onClosed(String w){}});
+            tc3.connectVerified(cIn,cOut,300,1000);
+            assertTrue(tc3.isConnected()&&tc3.verified,"probe-then-data telnet connected");
+            Thread.sleep(150);
+            synchronized(got2){assertTrue(got2.toString().contains("login:"),"probe-then-data banner received");}
+            tc3.close();
+        }
+        // --- Telnet verify: immediate banner -> connected fast ---
+        {
+            final PipedInputStream sIn=new PipedInputStream(65536); final PipedOutputStream cOut=new PipedOutputStream(sIn);
+            final PipedInputStream cIn=new PipedInputStream(65536); final PipedOutputStream sOut=new PipedOutputStream(cIn);
+            sOut.write("BusyBox login: ".getBytes("UTF-8")); sOut.flush();
+            TelnetClient tc4=new TelnetClient(new TelnetClient.Listener(){
+                public void onData(String s){} public void onClosed(String w){}});
+            long t0=System.currentTimeMillis();
+            tc4.connectVerified(cIn,cOut,3000,2000);
+            assertTrue(tc4.isConnected()&&System.currentTimeMillis()-t0<1500,"immediate banner connected fast");
+            tc4.close(); try{sOut.close();}catch(Exception ignored){}
+        }
+        // --- Telnet verify: EOF before data -> fail fast, no hang ---
+        {
+            final PipedInputStream sIn=new PipedInputStream(65536); final PipedOutputStream cOut=new PipedOutputStream(sIn);
+            final PipedInputStream cIn=new PipedInputStream(65536); final PipedOutputStream sOut=new PipedOutputStream(cIn);
+            sOut.close();
+            TelnetClient tc5=new TelnetClient(new TelnetClient.Listener(){
+                public void onData(String s){} public void onClosed(String w){}});
+            long t0=System.currentTimeMillis(); String err=null;
+            try{ tc5.connectVerified(cIn,cOut,3000,2000); }catch(Exception e){ err=e.getMessage(); }
+            assertTrue(err!=null&&err.contains("端口无响应")&&System.currentTimeMillis()-t0<2000,"EOF telnet fails fast: "+err);
+            assertTrue(!tc5.isConnected(),"EOF telnet not connected");
+        }
+
+        // --- Scripts: storage round-trip ---
+        List<ScriptStore.Script> defs=ScriptStore.defaults();
+        assertTrue(defs.size()==5,"preset scripts 5");
+        assertTrue(defs.get(0).name.equals("开ADB5555")&&defs.get(4).name.equals("看logcat尾部"),"preset names");
+        List<ScriptStore.Script> tricky=new ArrayList<ScriptStore.Script>();
+        tricky.add(new ScriptStore.Script("名字 带空格\n换行","echo 'hi'\necho \"x $HOME\"\n# comment\n"));
+        tricky.add(new ScriptStore.Script("",""));
+        tricky.add(new ScriptStore.Script("emoji-脚本","printf 'a\\nb'"));
+        List<ScriptStore.Script> back=ScriptStore.deserialize(ScriptStore.serialize(tricky));
+        assertTrue(back.size()==3,"script round-trip count");
+        assertTrue(back.get(0).name.equals(tricky.get(0).name)&&back.get(0).content.equals(tricky.get(0).content),"script round-trip tricky content");
+        assertTrue(back.get(2).content.equals(tricky.get(2).content),"script round-trip backslash");
+        assertTrue(ScriptStore.deserialize("").isEmpty()&&ScriptStore.deserialize("garbage").isEmpty(),"script deserialize empty/garbage");
+        assertTrue(ScriptStore.deserialize(ScriptStore.serialize(new ArrayList<ScriptStore.Script>())).isEmpty(),"script round-trip empty list");
+
+        // --- Scripts: telnet lines ---
+        List<String> lines=ScriptStore.telnetLines("#!/bin/sh\r\n\r\nid\r\necho hi\n  \nps\n");
+        assertTrue(lines.size()==3&&lines.get(0).equals("id")&&lines.get(2).equals("ps"),"telnet lines skip shebang/blank: "+lines);
+
+        // --- Scripts: adb command quoting, verify by running local sh ---
+        String script="#!/bin/sh\necho 'single'\necho \"double $((1+2))\"\nfor i in 1 2; do echo n=$i; done";
+        String cmd=ScriptStore.adbCommand(script);
+        assertTrue(cmd.startsWith("sh -c '")&&cmd.endsWith("'"),"adb command shape: "+cmd);
+        assertTrue(!cmd.contains("#!"),"adb command strips shebang");
+        Process proc=new ProcessBuilder("sh","-c",cmd.substring(0,0)+cmd).start();
+        // cmd itself is a shell command line; run it via sh -c <cmd>
+        String pout=new String(readAll(proc.getInputStream()),"UTF-8");
+        proc.waitFor();
+        assertTrue(pout.contains("single")&&pout.contains("double 3")&&pout.contains("n=2"),"adb command executes in sh: "+pout.replace("\n","|"));
+        String quoteCmd=ScriptStore.adbCommand("echo \"it's\"");
+        Process proc2=new ProcessBuilder("sh","-c",quoteCmd).start();
+        String pout2=new String(readAll(proc2.getInputStream()),"UTF-8"); proc2.waitFor();
+        assertTrue(pout2.trim().equals("it's"),"adb command single-quote escape: "+pout2.trim());
+
+        // --- Scripts: file names ---
+        assertTrue(ScriptStore.fileName("开ADB5555").equals("开ADB5555.sh"),"export file name");
+        assertTrue(ScriptStore.fileName("a/b c").equals("a_b_c.sh"),"export file name sanitize");
+        assertTrue(ScriptStore.nameFromFile("/sdcard/Download/my script.sh").equals("my script"),"import name from .sh");
+        assertTrue(ScriptStore.nameFromFile("notes.txt").equals("notes"),"import name from .txt");
+        
+        // --- APK install paths ---
+        assertTrue(ApkInstall.normalize("/sdcard/Download/a.apk",false).equals("/sdcard/Download/a.apk"),"apk local abs path");
+        assertTrue(ApkInstall.normalize("Download/a.apk",false).equals("/sdcard/Download/a.apk"),"apk local relative -> /sdcard");
+        assertTrue(ApkInstall.normalize("\"/sdcard/Download/my app.apk\"",false).equals("/sdcard/Download/my app.apk"),"apk strip quotes");
+        assertTrue(ApkInstall.normalize("a.apk",true).equals("/data/local/tmp/a.apk"),"apk remote relative -> tmp");
+        assertTrue(ApkInstall.normalize("~/a.apk",true).equals("/data/local/tmp/a.apk"),"apk remote ~/");
+        assertTrue(ApkInstall.validate("/sdcard/Download/a.apk")==null,"apk validate ok");
+        assertTrue(ApkInstall.validate("/sdcard/Download/A.APK")==null,"apk validate uppercase ext");
+        assertTrue(ApkInstall.validate("")!=null,"apk validate empty");
+        assertTrue(ApkInstall.validate("Download/a.apk")!=null,"apk validate relative rejected");
+        assertTrue(ApkInstall.validate("/sdcard/Download/a.zip")!=null,"apk validate non-apk rejected");
+        assertTrue(ApkInstall.validate("/sdcard/a.apk\nrm -rf /")!=null,"apk validate newline rejected");
+        assertTrue(ApkInstall.remoteTmpPath("/sdcard/Download/my app (1).apk").equals("/data/local/tmp/my_app__1_.apk"),"apk remote tmp sanitize: "+ApkInstall.remoteTmpPath("/sdcard/Download/my app (1).apk"));
+        assertTrue(ApkInstall.pmInstallCommand("/data/local/tmp/a.apk").equals("pm install -r '/data/local/tmp/a.apk' 2>&1; echo [pm-exit:$?]"),"pm command");
+        String trickyPath="/data/local/tmp/it's.apk";
+        String pmCmd=ApkInstall.pmInstallCommand(trickyPath);
+        Process pp=new ProcessBuilder("sh","-c","printf '%s' "+ApkInstall.shellQuote(trickyPath)).start();
+        String pq=new String(readAll(pp.getInputStream()),"UTF-8"); pp.waitFor();
+        assertTrue(pq.equals(trickyPath),"pm path quote escape: "+pq+" cmd="+pmCmd);
+        assertTrue(ApkInstall.installSucceeded("Success\n[pm-exit:0]"),"install success detect");
+        assertTrue(!ApkInstall.installSucceeded("Failure [INSTALL_FAILED]"),"install failure detect");
+        List<String> hist=ApkInstall.addHistory("/sdcard/Download/a.apk\n/sdcard/b.apk","/sdcard/Download/a.apk",8);
+        assertTrue(hist.size()==2&&hist.get(0).endsWith("a.apk"),"apk history dedupe front");
+        List<String> hist2=ApkInstall.addHistory(ApkInstall.joinHistory(hist),"/sdcard/c.apk",2);
+        assertTrue(hist2.size()==2&&hist2.get(0).equals("/sdcard/c.apk"),"apk history cap");
+        // --- Port probe: parse + classify ---
+        assertTrue(PortProbe.parsePorts("23,3000 2323;5555,23,0,99999,abc").equals(
+            Arrays.asList(23,3000,2323,5555)),"probe parse ports dedupe/validate");
+        assertTrue(PortProbe.parsePorts("").isEmpty()&&PortProbe.parsePorts(null).isEmpty(),"probe parse empty");
+        assertTrue(PortProbe.classify(new byte[0])==PortProbe.Kind.SILENT,"probe silent no data");
+        assertTrue(PortProbe.classify("BusyBox v1.36\r\nlogin: ".getBytes("UTF-8"))==PortProbe.Kind.TELNET,"probe classify telnet login");
+        assertTrue(PortProbe.classify(new byte[]{(byte)255,(byte)253,1,(byte)255,(byte)251,3})==PortProbe.Kind.TELNET,"probe classify telnet IAC");
+        assertTrue(PortProbe.classify("HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n".getBytes("UTF-8"))==PortProbe.Kind.HTTP,"probe classify http");
+        assertTrue(PortProbe.classify("hello random service".getBytes("UTF-8"))==PortProbe.Kind.DATA,"probe classify data");
+        byte[] cnxn=AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000001,262144,
+            "device::ro.product.name=box;ro.product.model=B860;ro.build.version.release=4.4.2;\0".getBytes("UTF-8"));
+        assertTrue(PortProbe.classify(cnxn)==PortProbe.Kind.ADB,"probe classify adb cnxn open");
+        byte[] auth=AdbClient.buildMessage(AdbClient.CMD_AUTH,1,0,new byte[20]);
+        assertTrue(PortProbe.classify(auth)==PortProbe.Kind.ADB_AUTH,"probe classify adb auth needed");
+        Object[] parsed=PortProbe.parseAdb(cnxn);
+        assertTrue(parsed!=null&&(Integer)parsed[0]==AdbClient.CMD_CNXN,"probe parseAdb cnxn");
+        assertTrue(PortProbe.parseAdb("not adb at all, plain text here".getBytes("UTF-8"))==null,"probe parseAdb non-adb null");
+        String info=PortProbe.adbBannerInfo((byte[])parsed[2]);
+        assertTrue(info.contains("B860")&&info.contains("4.4.2"),"probe adb banner model/version: "+info);
+        assertTrue(PortProbe.isAdbPort(5555)&&!PortProbe.isAdbPort(23)&&!PortProbe.isAdbPort(3000),"probe adb port range");
+        assertTrue(new PortProbe.Result(5555,PortProbe.Kind.ADB,"B860",12).line().contains("ADB 已开可连"),"probe label adb open");
+        assertTrue(new PortProbe.Result(5555,PortProbe.Kind.ADB_AUTH,"",12).line().contains("需盒子授权"),"probe label adb auth");
+        assertTrue(new PortProbe.Result(23,PortProbe.Kind.SILENT,"",12).line().contains("无回显"),"probe label silent fake");
+        assertTrue(PortProbe.snippet("login: \r\n".getBytes("UTF-8")).equals("login:"),"probe snippet");
+        System.out.println("ALL TESTS PASSED");
+    }
+}
