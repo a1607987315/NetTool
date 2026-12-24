@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
     private View[] pages=new View[4]; private Button[] navBtns=new Button[4]; private int curPage=0;
     private byte[] pendingPull=null; private String pendingPullName=""; private String pushDestDir="/sdcard/Download/";
     private ArrayAdapter<String> appAdapter; private List<String> appPkgs=new ArrayList<String>(); private boolean appSystem=false;
+    private volatile boolean guardOn=false; private String guardPkg="", guardComp="";
 
     private String appVersion(){
         try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
@@ -172,8 +173,7 @@ public class MainActivity extends Activity {
         col.addView(cmdRow,margins(new LinearLayout.LayoutParams(-1,-2),6,0));
 
         LinearLayout row2=new LinearLayout(this); row2.setOrientation(LinearLayout.HORIZONTAL);
-        addWeighted(row2,btn("logcat",new View.OnClickListener(){public void onClick(View v){
-            if(adbMode) sendCmd("logcat -d -t 200"); else append("[提示] logcat 在 ADB 页用\n");}}));
+        addWeighted(row2,btn("系统日志",new View.OnClickListener(){public void onClick(View v){systemLogDialog();}}));
         addWeighted(row2,btn("装APK",new View.OnClickListener(){public void onClick(View v){installApkMenu();}}));
         addWeighted(row2,btn("ADB密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}));
         addWeighted(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}));
@@ -1152,7 +1152,14 @@ public class MainActivity extends Activity {
             {"文件推送/拉取","手机文件推到盒子，或从盒子拉文件"},
             {"桌面安装","常用电视桌面/市场一键下载安装到盒子"},
             {"重启快捷","重启 / 重启到 recovery"},
-            {"装 APK","选文件或路径安装到盒子"}
+            {"装 APK","选文件或路径安装到盒子"},
+            {"系统日志","查看盒子 logcat，可筛选错误/分享"},
+            {"桌面守护","定时检查并拉起指定桌面（手机保持连接）"},
+            {"电视精简","预装应用勾选冻结/卸载，可恢复"},
+            {"恢复已卸载","把精简掉的预装应用装回"},
+            {"传输通道体检","ADB/Telnet/HTTP/sync 等通道一次测完"},
+            {"自启管理","禁止应用开机自启/后台运行"},
+            {"桌面应急","黑屏/桌面丢了：拉起、设默认、停用原厂"}
         };
         for(int i=0;i<items.length;i++){
             final int idx=i;
@@ -1161,7 +1168,10 @@ public class MainActivity extends Activity {
                     if(idx==0)screenshot(); else if(idx==1)scanDialog();
                     else if(idx==2)deviceSummary(); else if(idx==3)filesDialog();
                     else if(idx==4)desktopDialog(); else if(idx==5)rebootDialog();
-                    else installApkMenu();
+                    else if(idx==6)installApkMenu(); else if(idx==7)systemLogDialog();
+                    else if(idx==8)desktopGuardDialog(); else if(idx==9)slimDialog();
+                    else if(idx==10)restoreDialog(); else if(idx==11)channelTest();
+                    else if(idx==12)autostartDialog(); else desktopEmergencyDialog();
                 }});
             b.setGravity(Gravity.CENTER_VERTICAL|Gravity.LEFT); b.setPadding(dp(16),0,dp(12),0);
             c.addView(b,margins(new LinearLayout.LayoutParams(-1,dp(56)),8,0));
@@ -1394,6 +1404,339 @@ public class MainActivity extends Activity {
             }})
         .setNegativeButton("取消",null).show();
     }
+    // ---- system log / slim / restore / autostart / guard / emergency / channel test ----
+    private List<String> parsePkgs(String out){
+        List<String> list=new ArrayList<String>();
+        for(String line:out.split("\n")){ line=line.trim();
+            if(line.startsWith("package:")){ String p=line.substring(8).trim();
+                int sp=p.indexOf(' '); if(sp>0)p=p.substring(0,sp);
+                int eq=p.lastIndexOf('='); if(eq>0)p=p.substring(eq+1);
+                if(p.length()>0&&!list.contains(p))list.add(p); } }
+        Collections.sort(list); return list;
+    }
+    private boolean corePkg(String p){
+        return p.equals("android")||p.startsWith("com.android.systemui")
+            ||p.equals("com.android.settings")||p.startsWith("com.android.packageinstaller")
+            ||p.equals("com.google.android.packageinstaller")||p.equals("com.android.phone")
+            ||p.equals("com.android.shell")||p.equals("com.android.providers.settings")
+            ||p.equals("com.android.inputmethod.latin")||p.contains("inputmethod");
+    }
+    private void showTextDialog(final String title,final String text){
+        final TextView t=new TextView(this); t.setText(text.length()>0?text:"（无输出）");
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,12);
+        t.setTypeface(android.graphics.Typeface.MONOSPACE); t.setTextIsSelectable(true);
+        t.setPadding(dp(14),dp(10),dp(14),dp(10));
+        ScrollView sv=new ScrollView(this); sv.addView(t);
+        new AlertDialog.Builder(this).setTitle(title).setView(sv)
+        .setPositiveButton("分享",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                Intent i=new Intent(Intent.ACTION_SEND); i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_SUBJECT,title); i.putExtra(Intent.EXTRA_TEXT,text);
+                try{startActivity(Intent.createChooser(i,"分享"));}catch(Exception e){append("[分享失败] "+e+"\n");}
+            }})
+        .setNegativeButton("关闭",null).show();
+    }
+    private void systemLogDialog(){
+        if(!adbReady())return;
+        new AlertDialog.Builder(this).setTitle("系统日志 logcat")
+        .setItems(new String[]{"最近 200 行","最近 500 行","只看错误（*:E）最近 300 行","清空日志缓冲"},
+        new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,final int w){
+            if(w==3){ shellAsync("logcat -c","清空日志"); return; }
+            final String cmd=w==0?"logcat -d -t 200":w==1?"logcat -d -t 500":"logcat -d -t 300 *:E";
+            append("[系统日志] 读取中…\n");
+            new Thread(new Runnable(){public void run(){
+                try{ final String out=adb.exec(cmd);
+                    append("[系统日志] "+out.split("\n").length+" 行\n");
+                    handler.post(new Runnable(){public void run(){showTextDialog("系统日志",out.trim());}});
+                }catch(Exception e){append("[系统日志失败] "+e+"\n");}
+            }}).start();
+        }}).show();
+    }
+    private void slimDialog(){
+        if(!adbReady())return;
+        append("[电视精简] 读取预装应用…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                final List<String> pkgs=parsePkgs(adb.exec("pm list packages -s"));
+                handler.post(new Runnable(){public void run(){ slimPick(pkgs); }});
+            }catch(Exception e){append("[电视精简失败] "+e+"\n");}
+        }}).start();
+    }
+    private void slimPick(final List<String> pkgs){
+        if(pkgs.isEmpty()){append("[电视精简] 没读到系统应用\n");return;}
+        final String[] arr=pkgs.toArray(new String[0]);
+        final boolean[] checked=new boolean[arr.length];
+        new AlertDialog.Builder(this).setTitle("电视精简：勾选预装应用（"+arr.length+" 个）")
+        .setMultiChoiceItems(arr,checked,new DialogInterface.OnMultiChoiceClickListener(){
+            public void onClick(DialogInterface d,int w,boolean c){checked[w]=c;}})
+        .setPositiveButton("下一步",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                final List<String> sel=new ArrayList<String>();
+                for(int i=0;i<arr.length;i++) if(checked[i]) sel.add(arr[i]);
+                if(sel.isEmpty()){append("[电视精简] 没勾选\n");return;}
+                new AlertDialog.Builder(MainActivity.this).setTitle("精简 "+sel.size()+" 个应用")
+                .setMessage(sel.toString()+"\n\n冻结：停用不删，随时解冻（推荐）。\n卸载：pm uninstall --user 0，预装包还在系统分区，可在「恢复已卸载」装回。\n系统核心包会自动跳过。")
+                .setPositiveButton("冻结（推荐）",new DialogInterface.OnClickListener(){
+                    public void onClick(DialogInterface dd,int ww){slimRun(sel,false);}})
+                .setNeutralButton("卸载",new DialogInterface.OnClickListener(){
+                    public void onClick(DialogInterface dd,int ww){
+                        new AlertDialog.Builder(MainActivity.this).setTitle("确认卸载 "+sel.size()+" 个？")
+                        .setMessage("卸载后可在「恢复已卸载」装回。别卸桌面/输入法/设置。")
+                        .setPositiveButton("确认卸载",new DialogInterface.OnClickListener(){
+                            public void onClick(DialogInterface ddd,int www){slimRun(sel,true);}})
+                        .setNegativeButton("取消",null).show();}})
+                .setNegativeButton("取消",null).show();
+            }})
+        .setNegativeButton("取消",null).show();
+    }
+    private void slimRun(final List<String> sel,final boolean uninstall){
+        new Thread(new Runnable(){public void run(){
+            StringBuilder rec=new StringBuilder(prefs.getString("slimmed",""));
+            for(String p:sel){
+                if(corePkg(p)){append("[精简跳过核心包] "+p+"\n");continue;}
+                try{
+                    String out=adb.exec(uninstall?"pm uninstall --user 0 "+p:"pm disable-user --user 0 "+p);
+                    append("[精简"+(uninstall?"卸载":"冻结")+"] "+p+" "+out.trim()+"\n");
+                    if(("\n"+rec).indexOf("\n"+p+"\n")<0) rec.append(p).append("\n");
+                }catch(Exception e){append("[精简失败] "+p+" "+e+"\n");}
+            }
+            prefs.edit().putString("slimmed",rec.toString()).apply();
+            append("[电视精简完成] 恢复入口：工具页「恢复已卸载」\n");
+        }}).start();
+    }
+    private void restoreDialog(){
+        if(!adbReady())return;
+        append("[恢复已卸载] 查找可恢复应用…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                List<String> all=parsePkgs(adb.exec("pm list packages -u"));
+                List<String> installed=parsePkgs(adb.exec("pm list packages"));
+                final List<String> cand=new ArrayList<String>();
+                for(String p:all) if(!installed.contains(p)) cand.add(p);
+                for(String p:prefs.getString("slimmed","").split("\n"))
+                    if(p.trim().length()>0&&!cand.contains(p.trim())) cand.add(p.trim());
+                Collections.sort(cand);
+                handler.post(new Runnable(){public void run(){
+                    if(cand.isEmpty()){append("[恢复已卸载] 没有可恢复的应用\n");return;}
+                    final String[] arr=cand.toArray(new String[0]);
+                    final boolean[] checked=new boolean[arr.length];
+                    new AlertDialog.Builder(MainActivity.this).setTitle("恢复已卸载：勾选要装回的")
+                    .setMultiChoiceItems(arr,checked,new DialogInterface.OnMultiChoiceClickListener(){
+                        public void onClick(DialogInterface d,int w,boolean c){checked[w]=c;}})
+                    .setPositiveButton("恢复",new DialogInterface.OnClickListener(){
+                        public void onClick(DialogInterface d,int w){
+                            final List<String> sel=new ArrayList<String>();
+                            for(int i=0;i<arr.length;i++) if(checked[i]) sel.add(arr[i]);
+                            if(sel.isEmpty())return;
+                            new Thread(new Runnable(){public void run(){
+                                for(String p:sel){
+                                    try{
+                                        String out=adb.exec("cmd package install-existing "+p
+                                            +" 2>&1; pm install-existing "+p+" 2>&1; pm enable "+p+" 2>&1");
+                                        append("[恢复] "+p+" "+out.trim().replace("\n"," | ")+"\n");
+                                    }catch(Exception e){append("[恢复失败] "+p+" "+e+"\n");}
+                                }
+                                append("[恢复完成] 回应用页刷新确认\n");
+                            }}).start();
+                        }})
+                    .setNegativeButton("取消",null).show();
+                }});
+            }catch(Exception e){append("[恢复已卸载失败] "+e+"\n");}
+        }}).start();
+    }
+    private List<String> homeComponents(){
+        List<String> comps=new ArrayList<String>();
+        try{
+            String out=adb.exec("cmd package query-activities --components -a android.intent.action.MAIN -c android.intent.category.HOME 2>&1");
+            java.util.regex.Matcher m=java.util.regex.Pattern
+                .compile("([a-zA-Z][\\w.]+)/([\\w.$]+)").matcher(out);
+            while(m.find()){ String c=m.group(1)+"/"+m.group(2);
+                if(!comps.contains(c)) comps.add(c); }
+        }catch(Exception ignored){}
+        return comps;
+    }
+    private String compPkg(String comp){ int i=comp.indexOf('/'); return i>0?comp.substring(0,i):comp; }
+    private final Runnable guardTick=new Runnable(){public void run(){
+        if(!guardOn)return;
+        new Thread(new Runnable(){public void run(){
+            try{
+                if(adb==null||!(adb.connected||adb.host()!=null)){append("[桌面守护] ADB 未连接，守护暂停\n");return;}
+                String focus=adb.exec("dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2");
+                if(guardPkg.length()>0&&!focus.contains(guardPkg)){
+                    String cmd=guardComp.contains("/")
+                        ? "am start -n "+guardComp+" 2>&1"
+                        : "monkey -p "+guardPkg+" -c android.intent.category.LAUNCHER 1 2>&1";
+                    String out=adb.exec(cmd);
+                    append("[桌面守护] 当前不是 "+guardPkg+"，已拉起 "+out.trim()+"\n");
+                }
+            }catch(Exception e){append("[桌面守护] 检查失败 "+e+"\n");}
+        }}).start();
+        handler.postDelayed(this,15000);
+    }};
+    private void desktopGuardDialog(){
+        if(guardOn){
+            new AlertDialog.Builder(this).setTitle("桌面守护运行中")
+            .setMessage("守护桌面："+guardPkg+"\n每 15 秒经 ADB 检查，不在前台就拉起。手机要保持 NetTool 打开并连着盒子，盒子上不常驻。")
+            .setPositiveButton("停止守护",new DialogInterface.OnClickListener(){
+                public void onClick(DialogInterface d,int w){
+                    guardOn=false; handler.removeCallbacks(guardTick);
+                    append("[桌面守护] 已停止\n");}})
+            .setNegativeButton("继续守护",null).show();
+            return;
+        }
+        if(!adbReady())return;
+        append("[桌面守护] 读取已装桌面…\n");
+        new Thread(new Runnable(){public void run(){
+            final List<String> comps=homeComponents();
+            handler.post(new Runnable(){public void run(){
+                if(comps.isEmpty()){append("[桌面守护] 没读到桌面列表（盒子不支持 query-activities），先装个桌面再试\n");return;}
+                new AlertDialog.Builder(MainActivity.this).setTitle("选择要守护的桌面")
+                .setItems(comps.toArray(new String[0]),new DialogInterface.OnClickListener(){
+                    public void onClick(DialogInterface d,int w){
+                        guardComp=comps.get(w); guardPkg=compPkg(guardComp); guardOn=true;
+                        prefs.edit().putString("guard_comp",guardComp).apply();
+                        append("[桌面守护] 已启动："+guardComp+"，每 15 秒检查拉起，手机保持连接\n");
+                        handler.removeCallbacks(guardTick); handler.post(guardTick);
+                    }}).show();
+            }});
+        }}).start();
+    }
+    private void desktopEmergencyDialog(){
+        if(!adbReady())return;
+        append("[桌面应急] 读取桌面状态…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                final String cur=adb.exec("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>&1").trim();
+                final List<String> comps=homeComponents();
+                handler.post(new Runnable(){public void run(){ emergencyPick(cur,comps); }});
+            }catch(Exception e){append("[桌面应急失败] "+e+"\n");}
+        }}).start();
+    }
+    private void emergencyPick(final String cur,final List<String> comps){
+        append("[桌面应急] 当前默认桌面："+cur+"\n已装桌面："+comps+"\n");
+        if(comps.isEmpty()){append("[桌面应急] 没读到桌面，先在工具页装一个桌面\n");return;}
+        new AlertDialog.Builder(this).setTitle("桌面应急（当前："+cur+"）")
+        .setItems(comps.toArray(new String[0]),new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,final int w){
+                final String comp=comps.get(w);
+                new AlertDialog.Builder(MainActivity.this).setTitle(comp)
+                .setItems(new String[]{"立即拉起这个桌面","设为默认桌面","停用这个桌面（谨慎）","恢复启用这个桌面"},
+                new DialogInterface.OnClickListener(){public void onClick(DialogInterface dd,int ww){
+                    if(ww==0) shellAsync("am start -n "+comp,"拉起桌面");
+                    else if(ww==1) shellAsync("cmd package set-home-activity "+comp
+                        +" 2>&1; pm set-home-activity "+comp+" 2>&1; input keyevent 3","设默认桌面");
+                    else if(ww==3) shellAsync("pm enable "+compPkg(comp),"恢复桌面");
+                    else{
+                        if(comps.size()<2){append("[桌面应急] 只有一个桌面，不能停用，会黑屏没桌面\n");return;}
+                        new AlertDialog.Builder(MainActivity.this).setTitle("停用 "+compPkg(comp)+"？")
+                        .setMessage("停用原厂桌面后主页键会走其他桌面。先确认另一个桌面能正常打开并已设默认。恢复：桌面应急里选它点「恢复启用」，或恢复已卸载。")
+                        .setPositiveButton("确认停用",new DialogInterface.OnClickListener(){
+                            public void onClick(DialogInterface ddd,int www){
+                                shellAsync("pm disable-user --user 0 "+compPkg(comp)+"; input keyevent 3","停用桌面");}})
+                        .setNegativeButton("取消",null).show();
+                    }
+                }}).show();
+            }}).show();
+    }
+    private void autostartDialog(){
+        if(!adbReady())return;
+        append("[自启管理] 读取开机自启应用…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                String out=adb.exec("cmd package query-receivers --components -a android.intent.action.BOOT_COMPLETED 2>&1");
+                final List<String> comps=new ArrayList<String>();
+                java.util.regex.Matcher m=java.util.regex.Pattern
+                    .compile("([a-zA-Z][\\w.]+)/([\\w.$]+)").matcher(out);
+                while(m.find()){ String c=m.group(1)+"/"+m.group(2);
+                    if(!corePkg(m.group(1))&&!comps.contains(c)) comps.add(c); }
+                if(comps.isEmpty()){
+                    final List<String> user=parsePkgs(adb.exec("pm list packages -3"));
+                    handler.post(new Runnable(){public void run(){ autostartPick(user,null); }});
+                }else{
+                    handler.post(new Runnable(){public void run(){ autostartPick(comps,comps); }});
+                }
+            }catch(Exception e){append("[自启管理失败] "+e+"\n");}
+        }}).start();
+    }
+    private void autostartPick(final List<String> items,final List<String> comps){
+        if(items.isEmpty()){append("[自启管理] 没有可管理的应用\n");return;}
+        append(comps!=null?"[自启管理] 找到 "+items.size()+" 个开机自启组件\n"
+            :"[自启管理] 盒子不支持查自启组件，改按用户应用限制后台运行\n");
+        new AlertDialog.Builder(this).setTitle("自启管理：点选应用")
+        .setItems(items.toArray(new String[0]),new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,final int w){
+                final String item=items.get(w); final String pkg=compPkg(item);
+                new AlertDialog.Builder(MainActivity.this).setTitle(pkg)
+                .setItems(new String[]{"禁止自启/后台","恢复自启/后台"},
+                new DialogInterface.OnClickListener(){public void onClick(DialogInterface dd,int ww){
+                    if(ww==0){
+                        String cmd=(comps!=null?"pm disable "+item+" 2>&1; ":"")
+                            +"cmd appops set "+pkg+" RUN_IN_BACKGROUND ignore 2>&1;"
+                            +"cmd appops set "+pkg+" RUN_ANY_IN_BACKGROUND ignore 2>&1";
+                        shellAsync(cmd,"禁止自启 "+pkg);
+                    }else{
+                        String cmd=(comps!=null?"pm enable "+item+" 2>&1; ":"")
+                            +"cmd appops set "+pkg+" RUN_IN_BACKGROUND allow 2>&1;"
+                            +"cmd appops set "+pkg+" RUN_ANY_IN_BACKGROUND allow 2>&1";
+                        shellAsync(cmd,"恢复自启 "+pkg);
+                    }
+                }}).show();
+            }}).show();
+    }
+    private void channelTest(){
+        final String ip=ipEt.getText().toString().trim();
+        append("[通道体检] 开始，盒子 "+ip+" …\n");
+        showPage(0);
+        new Thread(new Runnable(){public void run(){
+            StringBuilder r=new StringBuilder();
+            // 1 ADB shell
+            try{ String o=adb.exec("echo __ok__; getprop ro.product.model");
+                r.append("1 ADB shell：").append(o.contains("__ok__")?"通":"异常 "+o.trim()).append("\n");
+            }catch(Exception e){ r.append("1 ADB shell：不通 ").append(e.getMessage()).append("\n"); }
+            // 2 Telnet ports
+            StringBuilder tp=new StringBuilder();
+            for(int port:new int[]{23,3000,2323}){
+                java.net.Socket s=new java.net.Socket();
+                try{ s.connect(new java.net.InetSocketAddress(ip,port),1200); tp.append(port).append("开 "); }
+                catch(Exception ignored){ tp.append(port).append("关 "); }
+                finally{ try{s.close();}catch(Exception ignored){} }
+            }
+            r.append("2 Telnet 端口：").append(tp).append("\n");
+            // 3 HTTP pull
+            try{
+                byte[] data="nettool-channel-test".getBytes("UTF-8");
+                HttpPush http=new HttpPush(data,"nettool_test.txt",null);
+                String url=http.start();
+                if(url==null) r.append("3 HTTP 拉取：手机无局域网 IP\n");
+                else{
+                    String o=adb.exec(HttpPush.downloadCommand(url,"/data/local/tmp/nettool_test.txt"));
+                    boolean ok=http.awaitServed(3000);
+                    http.stop();
+                    r.append("3 HTTP 拉取（wget/curl）：").append(ok?"通":"不通 "+o.trim()).append("\n");
+                }
+            }catch(Exception e){ r.append("3 HTTP 拉取：不通 ").append(e.getMessage()).append("\n"); }
+            // 4 sync push
+            try{ byte[] data="nettool-sync-test".getBytes("UTF-8");
+                adb.push(new ByteArrayInputStream(data),"/data/local/tmp/nettool_sync.txt",data.length);
+                r.append("4 ADB sync 推送：通\n");
+            }catch(Exception e){ r.append("4 ADB sync 推送：不通 ").append(e.getMessage()).append("\n"); }
+            // 5 base64 pull
+            try{ String o=adb.exec("base64 /data/local/tmp/nettool_sync.txt 2>/dev/null");
+                r.append("5 base64 拉取：").append(o.replaceAll("[^A-Za-z0-9+/=]","").length()>0?"通":"不通").append("\n");
+            }catch(Exception e){ r.append("5 base64 拉取：不通 ").append(e.getMessage()).append("\n"); }
+            // 6 screencap
+            try{ String o=adb.exec("screencap -p /data/local/tmp/nettool_test.png 2>&1; ls -l /data/local/tmp/nettool_test.png");
+                r.append("6 截图 screencap：").append(o.contains("nettool_test.png")&&!o.contains("No such")?"通":"不通 "+o.trim()).append("\n");
+            }catch(Exception e){ r.append("6 截图：不通 ").append(e.getMessage()).append("\n"); }
+            // 7 storage + pm
+            try{ String o=adb.exec("touch /data/local/tmp/nettool_w && echo __w__; pm list packages | head -1; df -h /data | tail -1");
+                r.append("7 存储可写+pm：").append(o.contains("__w__")?"通":"不通 ").append(o.trim().replace("\n"," | ")).append("\n");
+            }catch(Exception e){ r.append("7 存储+pm：不通 ").append(e.getMessage()).append("\n"); }
+            final String report=r.toString();
+            append("[通道体检结果]\n"+report);
+            handler.post(new Runnable(){public void run(){showTextDialog("传输通道体检",report);}});
+        }}).start();
+    }
     // ---- desktop install ----
     private static final String[][] DESKTOPS={
         {"当贝市场（里面可装当贝桌面）","http://dlap1.dbkan.com/update/dangbeimarket.apk","dangbeimarket.apk"},
@@ -1486,7 +1829,7 @@ public class MainActivity extends Activity {
         throw new IOException("重定向次数太多");
     }
     @Override protected void onDestroy(){
-        handler.removeCallbacks(adbKeepalive);
+        handler.removeCallbacks(adbKeepalive); guardOn=false; handler.removeCallbacks(guardTick);
         if(telnet!=null)telnet.close(); if(adb!=null)adb.close(); super.onDestroy();
     }
 }
