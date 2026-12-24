@@ -3,6 +3,8 @@ package com.nolan.nettool;
 import android.app.*;
 import android.content.*;
 import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.drawable.*;
 import android.net.Uri;
 import android.database.Cursor;
@@ -38,6 +40,9 @@ public class MainActivity extends Activity {
     private int selectedScript=-1;
     private LinearLayout scriptRow;
     private TextView scriptSelTv;
+    private View[] pages=new View[4]; private Button[] navBtns=new Button[4]; private int curPage=0;
+    private byte[] pendingPull=null; private String pendingPullName=""; private String pushDestDir="/sdcard/Download/";
+    private ArrayAdapter<String> appAdapter; private List<String> appPkgs=new ArrayList<String>(); private boolean appSystem=false;
 
     private String appVersion(){
         try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
@@ -173,8 +178,36 @@ public class MainActivity extends Activity {
         addWeighted(row2,btn("ADB密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}));
         addWeighted(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}));
         col.addView(row2,margins(new LinearLayout.LayoutParams(-1,dp(44)),6,0));
+        LinearLayout row3=new LinearLayout(this); row3.setOrientation(LinearLayout.HORIZONTAL);
+        addWeighted(row3,btn("截图",new View.OnClickListener(){public void onClick(View v){screenshot();}}));
+        addWeighted(row3,btn("扫局域网",new View.OnClickListener(){public void onClick(View v){scanDialog();}}));
+        addWeighted(row3,btn("设备摘要",new View.OnClickListener(){public void onClick(View v){deviceSummary();}}));
+        addWeighted(row3,btn("桌面安装",new View.OnClickListener(){public void onClick(View v){desktopDialog();}}));
+        col.addView(row3,margins(new LinearLayout.LayoutParams(-1,dp(44)),6,0));
 
-        setContentView(col);
+        pages[0]=col; pages[1]=buildRemotePage(); pages[2]=buildAppsPage(); pages[3]=buildToolsPage();
+        FrameLayout root=new FrameLayout(this); root.setBackgroundColor(BG);
+        for(View pg:pages){ pg.setVisibility(View.GONE); root.addView(pg,new FrameLayout.LayoutParams(-1,-1)); }
+        col.setPadding(dp(12),dp(10),dp(12),dp(84));
+        // liquid glass floating capsule nav (translucent, overlay, does not squeeze terminal)
+        LinearLayout nav=new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setPadding(dp(6),dp(6),dp(6),dp(6));
+        GradientDrawable glass=new GradientDrawable(); glass.setColor(0xCCFFFFFF);
+        glass.setCornerRadius(dp(28)); glass.setStroke(dp(1),0x66FFFFFF);
+        nav.setBackground(glass); nav.setElevation(dp(10));
+        String[] navNames={"终端","遥控","应用","工具"};
+        for(int i=0;i<4;i++){ final int idx=i;
+            Button nb=btn(navNames[i],new View.OnClickListener(){public void onClick(View v){showPage(idx);}});
+            navBtns[i]=nb;
+            LinearLayout.LayoutParams nlp=new LinearLayout.LayoutParams(0,dp(44),1);
+            if(i>0)nlp.setMargins(dp(4),0,0,0);
+            nav.addView(nb,nlp);
+        }
+        FrameLayout.LayoutParams navLp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
+        navLp.setMargins(dp(18),0,dp(18),dp(14));
+        root.addView(nav,navLp);
+        setContentView(root);
+        showPage(0);
         setMode(false);
         if(prefs.getBoolean("auto_update",true))
             handler.postDelayed(new Runnable(){public void run(){checkUpdate(false);}},2000);
@@ -824,6 +857,14 @@ public class MainActivity extends Activity {
             }}).start();
             return;
         }
+        if(req==45&&res==RESULT_OK&&data!=null&&data.getData()!=null){ pushPickedFile(data.getData()); return; }
+        if(req==46&&res==RESULT_OK&&data!=null&&data.getData()!=null){
+            final Uri dest=data.getData(); final byte[] bytes=pendingPull; pendingPull=null;
+            new Thread(new Runnable(){public void run(){
+                try{ OutputStream o=getContentResolver().openOutputStream(dest);
+                    o.write(bytes); o.close(); append("[已保存] "+pendingPullName+" ("+(bytes.length/1024)+"KB)\n");
+                }catch(Exception e){append("[保存失败] "+e+"\n");}}}).start();
+            return; }
         if(req==42&&res==RESULT_OK&&data!=null&&data.getData()!=null){
             pickedApk=data.getData();
             final String name=displayName(pickedApk);
@@ -964,6 +1005,485 @@ public class MainActivity extends Activity {
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
         try{ startActivity(i); append("[更新] 已拉起安装器，点安装覆盖升级\n"); }
         catch(Exception e){ append("[更新] 拉起安装器失败: "+e+"\n"); }
+    }
+    // ---- pages / liquid nav ----
+    private void showPage(int idx){
+        curPage=idx;
+        for(int i=0;i<4;i++){
+            if(pages[i]!=null) pages[i].setVisibility(i==idx?View.VISIBLE:View.GONE);
+            if(navBtns[i]!=null){
+                navBtns[i].setBackground(rounded(i==idx?BLUE:0x33FFFFFF,22));
+                navBtns[i].setTextColor(i==idx?Color.WHITE:TEXT);
+            }
+        }
+        if(idx==2&&appPkgs.isEmpty()) loadApps();
+    }
+    private LinearLayout pageCol(String title){
+        LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackgroundColor(BG); c.setPadding(dp(14),dp(14),dp(14),dp(84));
+        TextView t=tv(title,20,true); c.addView(t);
+        TextView st=tv("先在终端页连上盒子 ADB（默认5555）",12,false); st.setTextColor(MUTED); c.addView(st);
+        return c;
+    }
+    private boolean adbReady(){
+        if(adb!=null&&(adb.connected||adb.host()!=null)) return true;
+        append("[提示] 先连盒子 ADB 再用此功能\n"); showPage(0); return false;
+    }
+    private void shellAsync(final String cmd,final String label){
+        new Thread(new Runnable(){public void run(){
+            try{
+                if(adb!=null&&(adb.connected||adb.host()!=null)){
+                    String out=adb.exec(cmd);
+                    append("["+label+"] "+(out.trim().length()>0?out.trim():"已发送")+"\n");
+                }else if(telnet!=null&&telnet.isConnected()){
+                    telnet.send(cmd+"\r\n"); append("["+label+"] 已经 Telnet 发送\n");
+                }else append("[未连接] 先连 ADB 或 Telnet\n");
+            }catch(Exception e){append("["+label+" 失败] "+e+"\n");}
+        }}).start();
+    }
+    private Button keyBtn(String label,final int code){
+        Button b=btn(label,new View.OnClickListener(){public void onClick(View v){
+            shellAsync("input keyevent "+code,label);}});
+        return b;
+    }
+    private View buildRemotePage(){
+        LinearLayout c=pageCol("遥控器");
+        String[][] rows={
+            {"电源:26","主页:3","返回:4","菜单:82"},
+            {"音量+:24","静音:164","音量-:25","设置:176"},
+            {"频道+:166","上:19","频道-:167","播放/暂停:85"},
+            {"左:21","确定:23","右:22","快进:90"},
+            {"快退:89","下:20","停止:86","上一曲:88"}
+        };
+        for(String[] r:rows){
+            LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
+            for(String cell:r){
+                String[] kv=cell.split(":");
+                Button b=keyBtn(kv[0],Integer.parseInt(kv[1]));
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(56),1);
+                if(row.getChildCount()>0)lp.setMargins(dp(8),0,0,0);
+                row.addView(b,lp);
+            }
+            c.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),10,0));
+        }
+        LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
+        addWeighted(row,btn("截图看画面",new View.OnClickListener(){public void onClick(View v){screenshot();}}));
+        addWeighted(row,btn("重启盒子",new View.OnClickListener(){public void onClick(View v){rebootDialog();}}));
+        c.addView(row,margins(new LinearLayout.LayoutParams(-1,dp(52)),14,0));
+        TextView tip=tv("按键经 ADB input keyevent 发送，盒子没遥控器时用。",12,false);
+        tip.setTextColor(MUTED); c.addView(tip);
+        ScrollView sv=new ScrollView(this); sv.addView(c); return sv;
+    }
+    private View buildAppsPage(){
+        LinearLayout c=pageCol("应用管理");
+        LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
+        final EditText filter=edit("","搜索包名");
+        filter.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int a,int b,int d){}
+            public void onTextChanged(CharSequence s,int a,int b,int d){ refreshAppList(s.toString()); }
+            public void afterTextChanged(android.text.Editable s){}});
+        LinearLayout.LayoutParams flp=new LinearLayout.LayoutParams(0,dp(48),2);
+        flp.setMargins(0,0,dp(8),0); row.addView(filter,flp);
+        final Button toggle=btn("用户应用",new View.OnClickListener(){public void onClick(View v){
+            appSystem=!appSystem; ((Button)v).setText(appSystem?"系统应用":"用户应用"); loadApps();}});
+        row.addView(toggle,new LinearLayout.LayoutParams(0,dp(48),1));
+        Button refresh=btn("刷新",new View.OnClickListener(){public void onClick(View v){loadApps();}});
+        LinearLayout.LayoutParams rlp=new LinearLayout.LayoutParams(0,dp(48),1);
+        rlp.setMargins(dp(8),0,0,0); row.addView(refresh,rlp);
+        c.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),8,8));
+        appAdapter=new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,new ArrayList<String>());
+        ListView lv=new ListView(this); lv.setAdapter(appAdapter);
+        lv.setBackground(rounded(CARD,16));
+        lv.setOnItemClickListener(new AdapterView.OnItemClickListener(){
+            public void onItemClick(AdapterView<?> parent,View v,int pos,long id){
+                appActionDialog(appAdapter.getItem(pos));}});
+        c.addView(lv,new LinearLayout.LayoutParams(-1,0,1));
+        return c;
+    }
+    private void refreshAppList(final String q){
+        handler.post(new Runnable(){public void run(){
+            if(appAdapter==null)return;
+            appAdapter.clear();
+            for(String pkg:appPkgs) if(q==null||q.length()==0||pkg.contains(q)) appAdapter.add(pkg);
+            appAdapter.notifyDataSetChanged();
+        }});
+    }
+    private void loadApps(){
+        if(adb==null||!(adb.connected||adb.host()!=null)) return;
+        new Thread(new Runnable(){public void run(){
+            try{
+                String out=adb.exec("pm list packages "+(appSystem?"-s":"-3"));
+                List<String> list=new ArrayList<String>();
+                for(String line:out.split("\n")){
+                    line=line.trim();
+                    if(line.startsWith("package:")) list.add(line.substring(8).trim());
+                }
+                Collections.sort(list);
+                appPkgs=list; refreshAppList("");
+                append("[应用] 已加载 "+list.size()+" 个"+(appSystem?"系统":"用户")+"应用\n");
+            }catch(Exception e){append("[应用列表失败] "+e+"\n");}
+        }}).start();
+    }
+    private void appActionDialog(final String pkg){
+        if(pkg==null)return;
+        new AlertDialog.Builder(this).setTitle(pkg)
+        .setItems(new String[]{"启动","冻结（disable）","解冻（enable）","卸载","查看路径/版本"},
+        new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
+            if(w==0) shellAsync("monkey -p "+pkg+" -c android.intent.category.LAUNCHER 1","启动 "+pkg);
+            else if(w==1) shellAsync("pm disable-user --user 0 "+pkg,"冻结 "+pkg);
+            else if(w==2) shellAsync("pm enable "+pkg,"解冻 "+pkg);
+            else if(w==3){
+                new AlertDialog.Builder(MainActivity.this).setTitle("卸载 "+pkg+"？")
+                .setPositiveButton("卸载",new DialogInterface.OnClickListener(){
+                    public void onClick(DialogInterface dd,int ww){
+                        shellAsync("pm uninstall "+pkg,"卸载 "+pkg);
+                        handler.postDelayed(new Runnable(){public void run(){loadApps();}},2500);}})
+                .setNegativeButton("取消",null).show();
+            }
+            else shellAsync("pm path "+pkg+"; dumpsys package "+pkg+" | grep -m1 versionName","信息 "+pkg);
+        }}).show();
+    }
+    private View buildToolsPage(){
+        LinearLayout c=pageCol("工具");
+        String[][] items={
+            {"截图","截盒子画面到手机，可保存/分享"},
+            {"扫局域网找盒子","扫描网段 5555 端口，点选填 IP"},
+            {"设备摘要","型号/版本/分辨率/存储一页看全"},
+            {"文件推送/拉取","手机文件推到盒子，或从盒子拉文件"},
+            {"桌面安装","常用电视桌面/市场一键下载安装到盒子"},
+            {"重启快捷","重启 / 重启到 recovery"},
+            {"装 APK","选文件或路径安装到盒子"}
+        };
+        for(int i=0;i<items.length;i++){
+            final int idx=i;
+            Button b=btn(items[i][0]+"  ·  "+items[i][1],new View.OnClickListener(){
+                public void onClick(View v){
+                    if(idx==0)screenshot(); else if(idx==1)scanDialog();
+                    else if(idx==2)deviceSummary(); else if(idx==3)filesDialog();
+                    else if(idx==4)desktopDialog(); else if(idx==5)rebootDialog();
+                    else installApkMenu();
+                }});
+            b.setGravity(Gravity.CENTER_VERTICAL|Gravity.LEFT); b.setPadding(dp(16),0,dp(12),0);
+            c.addView(b,margins(new LinearLayout.LayoutParams(-1,dp(56)),8,0));
+        }
+        ScrollView sv=new ScrollView(this); sv.addView(c); return sv;
+    }
+    // ---- screenshot ----
+    private void screenshot(){
+        if(!adbReady())return;
+        append("[截图] 截取中…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                String out=adb.exec("screencap -p /data/local/tmp/nettool_shot.png 2>&1; base64 /data/local/tmp/nettool_shot.png 2>/dev/null || cat /data/local/tmp/nettool_shot.png | base64");
+                String b64=out.replaceAll("[^A-Za-z0-9+/=]","");
+                if(b64.length()<100) throw new IOException("截图为空，盒子可能不支持 screencap："+out.trim());
+                final byte[] png=android.util.Base64.decode(b64,android.util.Base64.DEFAULT);
+                final Bitmap bmp=BitmapFactory.decodeByteArray(png,0,png.length);
+                if(bmp==null) throw new IOException("截图数据解析失败");
+                handler.post(new Runnable(){public void run(){ showScreenshot(bmp,png); }});
+            }catch(Exception e){append("[截图失败] "+e+"\n");}
+        }}).start();
+    }
+    private void showScreenshot(final Bitmap bmp,final byte[] png){
+        ImageView iv=new ImageView(this); iv.setImageBitmap(bmp);
+        iv.setAdjustViewBounds(true); iv.setMaxHeight(dp(420));
+        new AlertDialog.Builder(this).setTitle("盒子截图 "+bmp.getWidth()+"x"+bmp.getHeight())
+        .setView(iv)
+        .setPositiveButton("保存到相册",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){ saveScreenshot(png); }})
+        .setNeutralButton("分享",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                try{
+                    File dir=new File(getCacheDir(),"scripts"); dir.mkdirs();
+                    File f=new File(dir,"nettool_shot.png");
+                    FileOutputStream o=new FileOutputStream(f); o.write(png); o.close();
+                    Uri uri=Uri.parse("content://"+ScriptProvider.AUTHORITY+"/nettool_shot.png");
+                    Intent i=new Intent(Intent.ACTION_SEND); i.setType("image/png");
+                    i.putExtra(Intent.EXTRA_STREAM,uri);
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(i,"分享截图"));
+                }catch(Exception e){append("[分享失败] "+e+"\n");}
+            }})
+        .setNegativeButton("关闭",null).show();
+    }
+    private void saveScreenshot(byte[] png){
+        try{
+            String name="nettool_"+System.currentTimeMillis()+".png";
+            ContentValues cv=new ContentValues();
+            cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,name);
+            cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/png");
+            if(Build.VERSION.SDK_INT>=29)
+                cv.put("relative_path","Pictures/NetTool");
+            Uri uri=getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cv);
+            OutputStream o=getContentResolver().openOutputStream(uri);
+            o.write(png); o.close();
+            append("[截图已保存到相册] "+name+"\n");
+        }catch(Exception e){append("[保存截图失败] "+e+"\n");}
+    }
+    // ---- LAN scan ----
+    private String localPrefix(){
+        String ip=ipEt.getText().toString().trim();
+        String[] parts=ip.split("\\.");
+        if(parts.length==4&&parts[3].length()>0) return parts[0]+"."+parts[1]+"."+parts[2]+".";
+        try{
+            Enumeration<java.net.NetworkInterface> en=java.net.NetworkInterface.getNetworkInterfaces();
+            while(en.hasMoreElements()){
+                Enumeration<java.net.InetAddress> addrs=en.nextElement().getInetAddresses();
+                while(addrs.hasMoreElements()){
+                    java.net.InetAddress a=addrs.nextElement();
+                    if(a instanceof java.net.Inet4Address&&!a.isLoopbackAddress()){
+                        String h=a.getHostAddress();
+                        return h.substring(0,h.lastIndexOf('.')+1);
+                    }
+                }
+            }
+        }catch(Exception ignored){}
+        return "192.168.1.";
+    }
+    private void scanDialog(){
+        final String prefix=localPrefix();
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12),dp(8),dp(12),dp(8));
+        final TextView prog=tv("扫描 "+prefix+"1-254 的 5555 端口…",12,false);
+        prog.setTextColor(MUTED); box.addView(prog);
+        final ArrayAdapter<String> adapter=new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,new ArrayList<String>());
+        ListView lv=new ListView(this); lv.setAdapter(adapter);
+        box.addView(lv,new LinearLayout.LayoutParams(-1,dp(300)));
+        final AlertDialog dlg=new AlertDialog.Builder(this).setTitle("局域网盒子（ADB 5555）")
+            .setView(box).setNegativeButton("关闭",null).create();
+        lv.setOnItemClickListener(new AdapterView.OnItemClickListener(){
+            public void onItemClick(AdapterView<?> parent,View v,int pos,long id){
+                String ip=adapter.getItem(pos);
+                ipEt.setText(ip); setMode(true); portEt.setText("5555");
+                saveHistory(ip); dlg.dismiss(); showPage(0);
+                append("[扫描] 已填 "+ip+":5555，点连接\n");
+            }});
+        dlg.show();
+        new Thread(new Runnable(){public void run(){
+            java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(48);
+            final List<java.util.concurrent.Future<?>> futs=new ArrayList<java.util.concurrent.Future<?>>();
+            for(int i=1;i<255;i++){
+                final String ip=prefix+i;
+                futs.add(pool.submit(new Runnable(){public void run(){
+                    java.net.Socket s=new java.net.Socket();
+                    try{
+                        s.connect(new java.net.InetSocketAddress(ip,5555),350);
+                        handler.post(new Runnable(){public void run(){
+                            adapter.add(ip); adapter.notifyDataSetChanged();
+                            prog.setText("已找到 "+adapter.getCount()+" 台，点选填入");}});
+                    }catch(Exception ignored){} finally{try{s.close();}catch(Exception ignored){}}
+                }}));
+            }
+            for(java.util.concurrent.Future<?> f:futs){try{f.get();}catch(Exception ignored){}}
+            pool.shutdown();
+            handler.post(new Runnable(){public void run(){
+                prog.setText(adapter.getCount()>0?"扫描完成，找到 "+adapter.getCount()+" 台，点选填入"
+                    :"没扫到开 5555 的设备，先 Telnet 开 ADB");}});
+        }}).start();
+    }
+    // ---- device summary / reboot ----
+    private void deviceSummary(){
+        if(!adbReady())return;
+        append("[设备摘要] 读取中…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                String cmd="echo 型号: $(getprop ro.product.model); echo 品牌: $(getprop ro.product.brand);"
+                    +" echo Android: $(getprop ro.build.version.release) \\(SDK $(getprop ro.build.version.sdk)\\);"
+                    +" echo CPU: $(getprop ro.product.cpu.abi); echo 序列号: $(getprop ro.serialno);"
+                    +" wm size; wm density; echo ---存储---; df -h /data /sdcard 2>/dev/null; echo ---内存---; free -m 2>/dev/null | head -2";
+                final String out=adb.exec(cmd);
+                append("[设备摘要]\n"+out+"\n");
+                handler.post(new Runnable(){public void run(){
+                    new AlertDialog.Builder(MainActivity.this).setTitle("设备摘要")
+                    .setMessage(out.trim()).setPositiveButton("好",null).show();}});
+            }catch(Exception e){append("[设备摘要失败] "+e+"\n");}
+        }}).start();
+    }
+    private void rebootDialog(){
+        new AlertDialog.Builder(this).setTitle("重启盒子")
+        .setItems(new String[]{"正常重启","重启到 recovery","重启到 bootloader"},
+        new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,final int w){
+            final String cmd=w==0?"reboot":w==1?"reboot recovery":"reboot bootloader";
+            new AlertDialog.Builder(MainActivity.this).setTitle("确认执行 "+cmd+"？")
+            .setPositiveButton("执行",new DialogInterface.OnClickListener(){
+                public void onClick(DialogInterface dd,int ww){ shellAsync(cmd,cmd); }})
+            .setNegativeButton("取消",null).show();
+        }}).show();
+    }
+    // ---- files push/pull ----
+    private void filesDialog(){
+        new AlertDialog.Builder(this).setTitle("文件推送/拉取")
+        .setItems(new String[]{"推送手机文件到盒子","从盒子拉取文件","浏览盒子目录"},
+        new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
+            if(w==0) pushFileDialog(); else if(w==1) pullFileDialog(); else browseDialog();
+        }}).show();
+    }
+    private void pushFileDialog(){
+        if(!adbReady())return;
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12),dp(8),dp(12),dp(8));
+        final EditText dirEt=new EditText(this);
+        dirEt.setText(prefs.getString("push_dir","/sdcard/Download/"));
+        dirEt.setHint("盒子目标目录"); dirEt.setSingleLine(true);
+        box.addView(dirEt);
+        new AlertDialog.Builder(this).setTitle("推送到盒子目录").setView(box)
+        .setPositiveButton("选文件",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                pushDestDir=dirEt.getText().toString().trim();
+                if(!pushDestDir.endsWith("/"))pushDestDir+="/";
+                prefs.edit().putString("push_dir",pushDestDir).apply();
+                Intent i=new Intent(Intent.ACTION_GET_CONTENT); i.setType("*/*");
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                try{startActivityForResult(i,45);}catch(Exception e){append("[无文件选择器] "+e+"\n");}
+            }})
+        .setNegativeButton("取消",null).show();
+    }
+    private void pushPickedFile(final Uri uri){
+        final String name=displayName(uri);
+        append("[推送] "+name+" -> "+pushDestDir+"\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                InputStream in=getContentResolver().openInputStream(uri);
+                adb.push(in,pushDestDir+name,querySize(uri));
+                append("[推送完成] "+pushDestDir+name+"\n");
+            }catch(Exception e){append("[推送失败] "+e+"\n");}
+        }}).start();
+    }
+    private void pullFileDialog(){
+        if(!adbReady())return;
+        final EditText pathEt=new EditText(this);
+        pathEt.setText(prefs.getString("pull_path","/sdcard/Download/"));
+        pathEt.setHint("盒子文件完整路径"); pathEt.setSingleLine(true);
+        new AlertDialog.Builder(this).setTitle("从盒子拉取文件（建议 20MB 内）").setView(pathEt)
+        .setPositiveButton("拉取",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                final String path=pathEt.getText().toString().trim();
+                prefs.edit().putString("pull_path",path).apply();
+                append("[拉取] "+path+" …\n");
+                new Thread(new Runnable(){public void run(){
+                    try{
+                        String out=adb.exec("base64 '"+path.replace("'","'\\''")+"' 2>/dev/null");
+                        String b64=out.replaceAll("[^A-Za-z0-9+/=]","");
+                        if(b64.length()==0) throw new IOException("文件为空或不存在");
+                        pendingPull=android.util.Base64.decode(b64,android.util.Base64.DEFAULT);
+                        pendingPullName=path.substring(path.lastIndexOf('/')+1);
+                        append("[拉取完成] "+pendingPullName+" ("+(pendingPull.length/1024)+"KB)，选保存位置\n");
+                        handler.post(new Runnable(){public void run(){
+                            Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            i.addCategory(Intent.CATEGORY_OPENABLE); i.setType("*/*");
+                            i.putExtra(Intent.EXTRA_TITLE,pendingPullName);
+                            try{startActivityForResult(i,46);}
+                            catch(Exception e){append("[无文件选择器] "+e+"\n");}}});
+                    }catch(Exception e){append("[拉取失败] "+e+"\n");}
+                }}).start();
+            }})
+        .setNegativeButton("取消",null).show();
+    }
+    private void browseDialog(){
+        if(!adbReady())return;
+        final EditText dirEt=new EditText(this);
+        dirEt.setText(prefs.getString("browse_dir","/sdcard/"));
+        dirEt.setSingleLine(true);
+        new AlertDialog.Builder(this).setTitle("浏览盒子目录").setView(dirEt)
+        .setPositiveButton("列目录",new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                final String dir=dirEt.getText().toString().trim();
+                prefs.edit().putString("browse_dir",dir).apply();
+                shellAsync("ls -la '"+dir.replace("'","'\\''")+"'","目录 "+dir);
+                showPage(0);
+            }})
+        .setNegativeButton("取消",null).show();
+    }
+    // ---- desktop install ----
+    private static final String[][] DESKTOPS={
+        {"当贝市场（里面可装当贝桌面）","http://dlap1.dbkan.com/update/dangbeimarket.apk","dangbeimarket.apk"},
+        {"沙发管家（里面可装沙发桌面）","http://app.shafa.com/shafa.apk","shafa.apk"},
+        {"Leanback 桌面（开源）","github:tsynik/LeanbackLauncher:","leanback.apk"},
+        {"FLauncher 桌面（开源 32位）","github:osrosal/flauncher:armeabi","flauncher.apk"}
+    };
+    private void desktopDialog(){
+        if(!adbReady())return;
+        String[] names=new String[DESKTOPS.length+1];
+        for(int i=0;i<DESKTOPS.length;i++)names[i]=DESKTOPS[i][0];
+        names[DESKTOPS.length]="自定义 APK 直链…";
+        new AlertDialog.Builder(this).setTitle("桌面安装（下载后装到盒子）")
+        .setItems(names,new DialogInterface.OnClickListener(){
+            public void onClick(DialogInterface d,int w){
+                if(w<DESKTOPS.length) downloadAndInstall(DESKTOPS[w][1],DESKTOPS[w][2],DESKTOPS[w][0]);
+                else{
+                    final EditText urlEt=new EditText(MainActivity.this);
+                    urlEt.setHint("https://…/xxx.apk"); urlEt.setSingleLine(true);
+                    new AlertDialog.Builder(MainActivity.this).setTitle("APK 直链").setView(urlEt)
+                    .setPositiveButton("下载安装",new DialogInterface.OnClickListener(){
+                        public void onClick(DialogInterface dd,int ww){
+                            String u=urlEt.getText().toString().trim();
+                            downloadAndInstall(u,"desktop.apk","自定义桌面");}})
+                    .setNegativeButton("取消",null).show();
+                }
+            }}).show();
+    }
+    private String resolveGithubAsset(String spec) throws Exception{
+        String[] p=spec.split(":",3); // github:owner/repo:keyword
+        String api="https://api.github.com/repos/"+p[1]+"/releases/latest";
+        java.net.HttpURLConnection c=(java.net.HttpURLConnection)new java.net.URL(api).openConnection();
+        c.setRequestProperty("User-Agent","NetTool"); c.setConnectTimeout(15000); c.setReadTimeout(30000);
+        InputStream in=c.getInputStream();
+        ByteArrayOutputStream o=new ByteArrayOutputStream(); byte[] buf=new byte[8192]; int r;
+        while((r=in.read(buf))>0)o.write(buf,0,r); in.close();
+        String json=new String(o.toByteArray(),"UTF-8");
+        java.util.regex.Matcher m=java.util.regex.Pattern
+            .compile("\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.apk)\"").matcher(json);
+        String first=null;
+        while(m.find()){
+            String u=m.group(1);
+            if(first==null)first=u;
+            if(p.length<3||p[2].length()==0||u.toLowerCase().contains(p[2].toLowerCase())) return u;
+        }
+        if(first!=null)return first;
+        throw new IOException("该项目最新 Release 没有 APK");
+    }
+    private void downloadAndInstall(final String url0,final String fileName,final String label){
+        append("[桌面] 下载 "+label+" …\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                String url=url0.startsWith("github:")?resolveGithubAsset(url0):url0;
+                byte[] data=downloadBytes(url,label);
+                append("[桌面] 下载完成 "+(data.length/1024)+"KB，推送安装到盒子…\n");
+                installFromStream(new ByteArrayInputStream(data),fileName,data.length);
+                append("[桌面] 装完在盒子上按主页键，选新桌面并点「始终」\n");
+            }catch(Exception e){append("[桌面安装失败] "+e+"\n");}
+        }}).start();
+    }
+    private byte[] downloadBytes(String url,String label) throws Exception{
+        for(int hop=0;hop<6;hop++){
+            java.net.HttpURLConnection c=(java.net.HttpURLConnection)new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent","Mozilla/5.0 (Linux; Android) NetTool");
+            c.setConnectTimeout(15000); c.setReadTimeout(60000);
+            int code=c.getResponseCode();
+            if(code>=300&&code<400){
+                String loc=c.getHeaderField("Location");
+                if(loc==null)throw new IOException("重定向无地址");
+                url=new java.net.URL(new java.net.URL(url),loc).toString();
+                continue;
+            }
+            if(code!=200)throw new IOException("下载 HTTP "+code+" "+url);
+            long total=c.getContentLengthLong();
+            InputStream in=c.getInputStream();
+            ByteArrayOutputStream o=new ByteArrayOutputStream();
+            byte[] buf=new byte[65536]; int r; int lastPct=-1;
+            while((r=in.read(buf))>0){
+                o.write(buf,0,r);
+                if(o.size()>200L*1024*1024)throw new IOException("文件太大");
+                if(total>0){int pct=(int)(o.size()*100/total);
+                    if(pct!=lastPct&&pct%10==0){lastPct=pct;
+                        append("[桌面] 下载 "+pct+"% ("+(o.size()/1024)+"/"+(total/1024)+"KB)\n");}}
+            }
+            in.close();
+            if(o.size()<1024)throw new IOException("下载内容异常（"+o.size()+" 字节），链接可能失效");
+            return o.toByteArray();
+        }
+        throw new IOException("重定向次数太多");
     }
     @Override protected void onDestroy(){
         handler.removeCallbacks(adbKeepalive);
