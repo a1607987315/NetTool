@@ -883,7 +883,7 @@ public class MainActivity extends Activity {
                     handler.post(new Runnable(){public void run(){
                         new AlertDialog.Builder(MainActivity.this)
                             .setTitle("有新版本 v"+info.versionName)
-                            .setMessage("当前 v"+appVersion()+"，新版 v"+info.versionName+"。下载后校验再安装？")
+                            .setMessage("当前 v"+appVersion()+"，新版 v"+info.versionName+"。"+(info.changelog.length()>0?"\n\n更新说明：\n"+info.changelog:"")+"\n\n下载后校验再安装？")
                             .setPositiveButton("下载安装",new DialogInterface.OnClickListener(){
                                 public void onClick(DialogInterface d,int w){downloadUpdate(info);}})
                             .setNegativeButton("稍后",new DialogInterface.OnClickListener(){
