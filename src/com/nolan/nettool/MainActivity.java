@@ -51,7 +51,7 @@ public class MainActivity extends Activity {
     private GradientDrawable rounded(int color,int radius){
         GradientDrawable g=new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(radius)); return g;
     }
-    private void setBg(View v,int color){ v.setBackground(rounded(color,12)); }
+    private void setBg(View v,int color){ v.setBackground(rounded(color,16)); }
     private LinearLayout.LayoutParams margins(LinearLayout.LayoutParams lp,int t,int b){
         lp.setMargins(0,dp(t),0,dp(b)); return lp;
     }
@@ -63,11 +63,11 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
 
         LinearLayout col=new LinearLayout(this); col.setOrientation(LinearLayout.VERTICAL);
-        col.setBackgroundColor(BG); col.setPadding(dp(12),dp(10),dp(12),dp(8));
+        col.setBackgroundColor(BG); col.setPadding(dp(16),dp(14),dp(16),dp(96));
 
         LinearLayout titleRow=new LinearLayout(this); titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title=tv("Telnet / ADB 工具",20,true); title.setSingleLine(true);
+        TextView title=tv("NetTool",26,true); title.setSingleLine(true);
         titleRow.addView(title,new LinearLayout.LayoutParams(0,-2,1));
         TextView verTv=tv("v"+appVersion(),13,true); verTv.setSingleLine(true); verTv.setTextColor(BLUE);
         verTv.setBackground(rounded(GREY,10)); verTv.setPadding(dp(14),dp(8),dp(14),dp(8));
@@ -77,12 +77,12 @@ public class MainActivity extends Activity {
         verTv.setOnClickListener(new View.OnClickListener(){public void onClick(View v){updateDialog();}});
         titleRow.addView(verTv,new LinearLayout.LayoutParams(-2,-2));
         col.addView(titleRow);
-        TextView hint=tv("Telnet 登录开 adbd，再切 ADB 连同一 IP",12,false);
+        TextView hint=tv("Telnet 登录开 adbd，再切 ADB 连同一 IP",13,false);
         hint.setTextColor(MUTED); hint.setSingleLine(true); col.addView(hint);
 
         // segmented mode switch
         LinearLayout tabs=new LinearLayout(this); tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setBackground(rounded(GREY,14)); tabs.setPadding(dp(4),dp(4),dp(4),dp(4));
+        tabs.setBackground(rounded(GREY,18)); tabs.setPadding(dp(4),dp(4),dp(4),dp(4));
         telnetTab=btn("Telnet",new View.OnClickListener(){public void onClick(View v){setMode(false);}});
         adbTab=btn("ADB",new View.OnClickListener(){public void onClick(View v){setMode(true);}});
         tabs.addView(telnetTab,new LinearLayout.LayoutParams(0,dp(40),1));
@@ -91,8 +91,8 @@ public class MainActivity extends Activity {
 
         // connection card
         LinearLayout card=new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(rounded(CARD,16)); card.setElevation(dp(2));
-        card.setPadding(dp(10),dp(10),dp(10),dp(8));
+        card.setBackground(rounded(CARD,24)); card.setElevation(dp(3));
+        card.setPadding(dp(14),dp(14),dp(14),dp(12));
         LinearLayout addr=new LinearLayout(this); addr.setOrientation(LinearLayout.HORIZONTAL);
         ipEt=edit(prefs.getString("ip","192.168.10."),"机顶盒 IP");
         ipEt.setInputType(InputType.TYPE_CLASS_TEXT);
@@ -145,7 +145,7 @@ public class MainActivity extends Activity {
         buildScriptButtons();
         handler.postDelayed(adbKeepalive,20000);
 
-        scroll=new ScrollView(this); scroll.setBackground(rounded(DARK,14));
+        scroll=new ScrollView(this); scroll.setBackground(rounded(DARK,22)); scroll.setElevation(dp(3));
         outputTv=new TextView(this); outputTv.setTextColor(0xFFE8F2F8); outputTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,13);
         outputTv.setPadding(dp(12),dp(10),dp(12),dp(10));
         outputTv.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -174,7 +174,30 @@ public class MainActivity extends Activity {
         addWeighted(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}));
         col.addView(row2,margins(new LinearLayout.LayoutParams(-1,dp(44)),6,0));
 
-        setContentView(col);
+
+        // Flyme-style floating bottom navigation (shortcuts, functions unchanged)
+        FrameLayout root=new FrameLayout(this); root.setBackgroundColor(BG);
+        root.addView(col,new FrameLayout.LayoutParams(-1,-1));
+        LinearLayout nav=new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackground(rounded(CARD,30)); nav.setElevation(dp(8));
+        nav.setPadding(dp(8),dp(6),dp(8),dp(6)); nav.setGravity(Gravity.CENTER_VERTICAL);
+        String[][] navDefs={{"⌂","Telnet"},{"▦","ADB"},{"</>","脚本"},{"◎","探测"},{"⚙","设置"}};
+        for(int i=0;i<navDefs.length;i++){
+            final int idx=i;
+            TextView item=tv(navDefs[i][0]+"\n"+navDefs[i][1],12,true);
+            item.setGravity(Gravity.CENTER); item.setPadding(dp(4),dp(6),dp(4),dp(6));
+            item.setBackground(rounded(i==0?GREY:Color.TRANSPARENT,22));
+            item.setTextColor(i==0?BLUE:TEXT);
+            item.setOnClickListener(new View.OnClickListener(){public void onClick(View v){
+                if(idx==0)setMode(false); else if(idx==1)setMode(true);
+                else if(idx==2)runSelectedScript(); else if(idx==3)probeDialog(); else updateDialog();
+            }});
+            nav.addView(item,new LinearLayout.LayoutParams(0,-2,1));
+        }
+        FrameLayout.LayoutParams navLp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
+        navLp.setMargins(dp(16),0,dp(16),dp(14));
+        root.addView(nav,navLp);
+        setContentView(root);
         setMode(false);
         if(prefs.getBoolean("auto_update",true))
             handler.postDelayed(new Runnable(){public void run(){checkUpdate(false);}},2000);
@@ -216,7 +239,7 @@ public class MainActivity extends Activity {
     private EditText edit(String val,String hint){
         EditText e=new EditText(this); e.setText(val); e.setHint(hint); e.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,15);
         e.setTextColor(TEXT); e.setHintTextColor(MUTED); e.setSingleLine(true);
-        GradientDrawable g=rounded(CARD,12); g.setStroke(dp(1),GREY); e.setBackground(g);
+        GradientDrawable g=rounded(0xFFF2F5F8,16); g.setStroke(dp(1),GREY); e.setBackground(g);
         e.setPadding(dp(12),dp(8),dp(12),dp(8)); return e;
     }
     private Button btn(String s,View.OnClickListener l){
@@ -226,8 +249,8 @@ public class MainActivity extends Activity {
         b.setPadding(dp(4),0,dp(4),0); b.setMinWidth(0); b.setMinimumWidth(0);
         b.setOnClickListener(l);
         StateListDrawable st=new StateListDrawable();
-        st.addState(new int[]{android.R.attr.state_pressed},rounded(0xFFCFDEEC,12));
-        st.addState(new int[]{},rounded(GREY,12));
+        st.addState(new int[]{android.R.attr.state_pressed},rounded(0xFFCFDEEC,16));
+        st.addState(new int[]{},rounded(GREY,16));
         b.setBackground(st);
         return b;
     }
