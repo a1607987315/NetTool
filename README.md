@@ -62,3 +62,16 @@
 - ADB 探测：5555-5565 直接做 ADB 握手（CNXN→CNXN 回复=已开可连读 banner 型号；AUTH token 后用本机密钥签名，仍 AUTH=需授权；回非 ADB 数据=端口通但不是 ADB；无响应/被关=未开）。探测不发公钥，不会在盒子弹窗；真正连接时才弹授权确认。
 - 离线测试新增：端口列表解析去重校验、Telnet IAC/login、HTTP、未知数据、ADB CNXN/AUTH 分类、banner 型号版本提取、状态文案。
 - 未真机实测：他盒子各端口真实回显分类、代理开启时假通标注、ADB 需授权状态。
+
+## 2.1 假连接修复 + HTTP 推送优先
+- ADB 显示已连接但发命令 Broken pipe（假连接）：发送失败立即清连接标志、状态变红，
+  自动重连一次并重发（仅命令未执行阶段；已出输出的不重发防重复执行）。
+  每条命令独立 shell 流、等 OKAY/CLSE，CLSE 先于 OKAY 视为拒绝并重连重发；
+  exec/push/ping 串行化，连点不串流。20 秒保活 ping，断了状态变红。
+- 装 APK 改 HTTP 推送优先：手机起临时 HTTP 服务（随机 token 路径、单文件、发完即关），
+  盒子经 ADB 或 Telnet shell 用 busybox wget/wget/curl 从手机局域网 IP 下载到
+  /data/local/tmp，校验大小后 pm install -r，显示发送进度。HTTP 失败回退 ADB sync 推送。
+  老盒子 adbd 易断，sync/shell-cat 都 Broken pipe 时 HTTP 最稳；前提手机与盒子同局域网、
+  盒子能访问手机 IP（关手机代理/VPN 的局域网拦截）。
+- 离线测试 139 项全过：新增断链自动重连重发（状态绿→红→绿）、CLSE 拒绝重连、
+  保活 ping、HTTP 服务字节一致/错 token 404/下载命令链/IP 挑选。

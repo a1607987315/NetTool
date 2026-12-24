@@ -18,14 +18,43 @@ public final class AdbClient {
     private String host; private int port;
 
     public interface Listener { void onLog(String s); }
+    /** Notified when the link dies (or is re-established) outside explicit close(). */
+    public interface StateListener { void onState(boolean connected,String why); }
     private Socket socket; private InputStream in; private OutputStream out;
+    private Closeable closer;
+    /** Transport seam for offline tests (local sockets are intercepted in dev env). */
+    public static final class Conn{
+        public final InputStream in; public final OutputStream out; public final Closeable closer;
+        public Conn(InputStream i,OutputStream o,Closeable c){in=i;out=o;closer=c;}
+    }
+    public interface Connector{ Conn open(String host,int port) throws Exception; }
+    private Connector connector;
+    public void setConnector(Connector c){ connector=c; }
     private KeyPair keyPair; private Listener listener;
+    private StateListener stateListener;
     private int nextLocalId=1;
     public volatile boolean connected=false;
     public String banner="";
+    /** Serializes exec/push/ping so concurrent taps can't interleave on one socket. */
+    private final Object opLock=new Object();
+    private volatile boolean busy=false;
+    public boolean isBusy(){ return busy; }
+    public String host(){ return host; } public int port(){ return port; }
 
     public AdbClient(KeyPair kp, Listener l){ keyPair=kp; listener=l; }
+    public void setStateListener(StateListener l){ stateListener=l; }
     private void log(String s){ if(listener!=null) listener.onLog(s); }
+    private void notifyState(boolean c,String why){
+        StateListener l=stateListener; if(l!=null) l.onState(c,why);
+    }
+    /** Link is dead: clear the flag (no more fake "已连接"), close socket, tell UI. */
+    private void markDead(String why){
+        boolean was=connected; connected=false;
+        try{if(socket!=null)socket.close();}catch(Exception ignored){}
+        try{if(closer!=null)closer.close();}catch(Exception ignored){}
+        socket=null; closer=null;
+        if(was){ log("连接已断开: "+why); notifyState(false,why); }
+    }
 
     static final class Msg{int cmd,arg0,arg1;byte[] data;}
 
@@ -65,10 +94,31 @@ public final class AdbClient {
 
     public void connect(String host,int port) throws Exception{
         this.host=host; this.port=port;
-        socket=new Socket(); socket.connect(new InetSocketAddress(host,port),8000);
-        socket.setSoTimeout(30000); socket.setTcpNoDelay(true);
-        in=socket.getInputStream(); out=socket.getOutputStream();
-        handshake();
+        try{if(socket!=null)socket.close();}catch(Exception ignored){}
+        try{if(closer!=null)closer.close();}catch(Exception ignored){}
+        socket=null; closer=null; connected=false;
+        if(connector!=null){
+            Conn c=connector.open(host,port);
+            in=c.in; out=c.out; closer=c.closer;
+        }else{
+            socket=new Socket(); socket.connect(new InetSocketAddress(host,port),8000);
+            socket.setSoTimeout(120000); socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
+            in=socket.getInputStream(); out=socket.getOutputStream();
+        }
+        try{ handshake(); }
+        catch(Exception e){ connected=false;
+            try{if(socket!=null)socket.close();}catch(Exception ignored){}
+            try{if(closer!=null)closer.close();}catch(Exception ignored){}
+            socket=null; closer=null; throw e; }
+        notifyState(true,"ADB 已连接 "+host+":"+port);
+    }
+    /** Reconnect to the last host:port once. Returns false if no target known. */
+    public boolean reconnect() throws Exception{
+        if(host==null) return false;
+        log("自动重连 "+host+":"+port+" …");
+        connect(host,port);
+        return true;
     }
     /** For offline tests with piped streams. */
     public void connectStreams(InputStream i,OutputStream o) throws Exception{
@@ -105,31 +155,85 @@ public final class AdbClient {
         }
     }
 
-    /** Run one shell command, collect output until stream closes. Blocking; call off UI thread. */
+    /** Failure before the command could run (OPEN send / waiting OKAY): safe to resend after reconnect. */
+    static final class ExecFailure extends IOException{
+        final boolean safeRetry;
+        ExecFailure(String msg,boolean safe){ super(msg); safeRetry=safe; }
+        ExecFailure(Throwable cause,boolean safe){ super(String.valueOf(cause)); safeRetry=safe; initCause(cause); }
+    }
+
+    /**
+     * Run one shell command (own stream per command), collect output until CLSE.
+     * On a dead link (Broken pipe/EOF before OKAY) mark disconnected, auto-reconnect
+     * once and resend. Failure after output started is NOT resent (may have run).
+     * Blocking; call off UI thread. Serialized against push/ping.
+     */
     public String exec(String command) throws Exception{
-        if(!connected) throw new IOException("not connected");
+        synchronized(opLock){
+            busy=true;
+            try{
+                if(!connected){
+                    if(host==null) throw new IOException("not connected");
+                    reconnect();
+                }
+                try{
+                    return execOnce(command);
+                }catch(ExecFailure e){
+                    markDead(e.getMessage());
+                    if(!e.safeRetry || host==null) throw e;
+                    log("发送失败（"+e.getMessage()+"），重连后重发…");
+                    reconnect();
+                    try{ return execOnce(command); }
+                    catch(ExecFailure e2){ markDead(e2.getMessage()); throw e2; }
+                }
+            }finally{ busy=false; }
+        }
+    }
+
+    private String execOnce(String command) throws Exception{
         int local=nextLocalId++;
-        send(CMD_OPEN,local,0,("shell:"+command+"\0").getBytes("UTF-8"));
-        StringBuilder sb=new StringBuilder(); int remote=0;
+        try{ send(CMD_OPEN,local,0,("shell:"+command+"\0").getBytes("UTF-8")); }
+        catch(IOException e){ throw new ExecFailure(e,true); }
+        StringBuilder sb=new StringBuilder(); int remote=0; boolean opened=false;
         while(true){
-            Msg m=readMsg();
-            if(m.arg1!=local) continue;
-            if(m.cmd==CMD_OKAY){ remote=m.arg0; }
+            Msg m;
+            try{ m=readMsg(); }
+            catch(IOException e){ throw new ExecFailure(e,!opened&&sb.length()==0); }
+            if(m.arg1!=local) continue; // stale stream from earlier command
+            if(m.cmd==CMD_OKAY){ remote=m.arg0; opened=true; }
             else if(m.cmd==CMD_WRTE){
-                remote=m.arg0;
+                remote=m.arg0; opened=true;
                 sb.append(new String(m.data,"UTF-8"));
-                send(CMD_OKAY,local,remote,null);
+                try{ send(CMD_OKAY,local,remote,null); }
+                catch(IOException e){ throw new ExecFailure(e,false); }
             } else if(m.cmd==CMD_CLSE){
                 try{send(CMD_CLSE,local,remote,null);}catch(Exception ignored){}
+                if(!opened) throw new ExecFailure("shell open refused (CLSE before OKAY)",true);
                 break;
             }
         }
         return sb.toString();
     }
 
+    /** Keepalive probe: true if link answers; dead link auto-reconnects via exec(). */
+    public boolean ping(){
+        if(busy) return connected;
+        try{ return exec("echo __nettool_ping__").contains("__nettool_ping__"); }
+        catch(Exception e){ return false; }
+    }
+
     /** Push a stream to remote path. Tries sync:, falls back to shell cat. Blocking. */
     public void push(InputStream src,String remotePath,long total) throws Exception{
-        if(!connected) throw new IOException("not connected");
+        synchronized(opLock){ busy=true;
+        try{ pushLocked(src,remotePath,total); }
+        catch(IOException e){ markDead(e.getMessage()); throw e; }
+        finally{ busy=false; } }
+    }
+    private void pushLocked(InputStream src,String remotePath,long total) throws Exception{
+        if(!connected){
+            if(host==null) throw new IOException("not connected");
+            reconnect();
+        }
         byte[] buffered=null;
         if(total>0 && total<=128L*1024*1024){
             ByteArrayOutputStream bos=new ByteArrayOutputStream((int)total);
@@ -144,9 +248,15 @@ public final class AdbClient {
             log("[push] sync 失败: "+e.getMessage());
             if(buffered==null) throw e;
             log("[push] 改走 shell cat 推送…");
-            if(host!=null && (!connected || socket==null || socket.isClosed())){
-                log("[push] 连接已断，重新连接 "+host+":"+port+"…");
-                connect(host,port);
+            String em=String.valueOf(e.getMessage());
+            boolean linkDead=!connected||(host!=null&&socket==null&&connector==null)
+                ||(socket!=null&&socket.isClosed())
+                ||em.contains("Broken pipe")||em.contains("closed")||em.contains("abort")
+                ||em.contains("reset")||em.contains("EOF");
+            if(linkDead){
+                markDead(em);
+                if(host==null) throw e;
+                reconnect();
             }
             shellPush(buffered,remotePath);
         }
@@ -257,5 +367,8 @@ public final class AdbClient {
         o.write(id.getBytes("UTF-8"));
         o.write(len&0xff);o.write((len>>8)&0xff);o.write((len>>16)&0xff);o.write((len>>24)&0xff);
     }
-    public void close(){ connected=false; try{if(socket!=null)socket.close();}catch(Exception ignored){} }
+    public void close(){ connected=false;
+        try{if(socket!=null)socket.close();}catch(Exception ignored){}
+        try{if(closer!=null)closer.close();}catch(Exception ignored){}
+        socket=null; closer=null; }
 }

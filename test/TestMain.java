@@ -368,6 +368,128 @@ public class TestMain{
             c3.close();
         }
         assertTrue(ApkInstall.remoteTmpPath("/sdcard/Download/NetTool.apk").equals("/data/local/tmp/NetTool.apk"),"remote tmp plain name kept");
+
+        // --- ADB dead link: exec Broken pipe/EOF -> markDead, auto-reconnect, resend ---
+        {
+            final int[] connCount={0};
+            final List<Boolean> states=Collections.synchronizedList(new ArrayList<Boolean>());
+            AdbClient c4=new AdbClient(kp,new AdbClient.Listener(){public void onLog(String x){System.out.println("[reconnect] "+x);}});
+            c4.setStateListener(new AdbClient.StateListener(){
+                public void onState(boolean c,String why){states.add(c);}});
+            c4.setConnector(new AdbClient.Connector(){
+                public AdbClient.Conn open(String host,int port) throws Exception{
+                    final int n=++connCount[0];
+                    final PipedInputStream sIn=new PipedInputStream(65536);
+                    final PipedOutputStream cOut=new PipedOutputStream(sIn);
+                    final PipedInputStream cIn=new PipedInputStream(65536);
+                    final PipedOutputStream sOut=new PipedOutputStream(cIn);
+                    Thread srv=new Thread(new Runnable(){public void run(){
+                        try{
+                            Object[] m=readMsg(sIn); // CNXN
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000000,4096,
+                                "device::ro.product.model=OldBox\0".getBytes("UTF-8")));sOut.flush();
+                            if(n==1){
+                                // link dies right after CNXN (fake-connected like real box)
+                                sOut.close(); cOut.close(); return;
+                            }
+                            m=readMsg(sIn); // OPEN shell:id (resent)
+                            String dest=new String((byte[])m[3],"UTF-8");
+                            assertTrue(dest.startsWith("shell:id"),"resent shell dest: "+dest.trim());
+                            int local=(Integer)m[1];
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,7,local,null));sOut.flush();
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,7,local,"uid=0(root)\n".getBytes("UTF-8")));sOut.flush();
+                            readMsg(sIn); // ack
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,7,local,null));sOut.flush();
+                            readMsg(sIn); // client CLSE reply
+                            // ping stream
+                            m=readMsg(sIn);
+                            int local2=(Integer)m[1];
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,8,local2,null));sOut.flush();
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,8,local2,"__nettool_ping__\n".getBytes("UTF-8")));sOut.flush();
+                            readMsg(sIn);
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,8,local2,null));sOut.flush();
+                        }catch(Throwable e){e.printStackTrace();}
+                    }}); srv.setDaemon(true); srv.start();
+                    return new AdbClient.Conn(cIn,cOut,new Closeable(){
+                        public void close(){try{cOut.close();}catch(Exception ignored){}
+                            try{cIn.close();}catch(Exception ignored){}}});
+                }});
+            c4.connect("192.168.10.61",5555);
+            assertTrue(c4.connected,"reconnect-test initial connected");
+            String out4=c4.exec("id");
+            assertTrue(out4.contains("uid=0"),"exec auto-reconnect+resend output: "+out4.trim());
+            assertTrue(connCount[0]==2,"exactly one reconnect ("+connCount[0]+")");
+            assertTrue(c4.connected,"connected after reconnect");
+            assertTrue(states.equals(Arrays.asList(true,false,true)),"state sequence green->red->green: "+states);
+            assertTrue(c4.ping(),"keepalive ping ok");
+            c4.close();
+            assertTrue(!c4.connected,"close clears connected");
+        }
+        // --- ADB shell CLSE before OKAY -> reconnect + resend ---
+        {
+            final int[] connCount={0};
+            AdbClient c5=new AdbClient(kp,new AdbClient.Listener(){public void onLog(String x){System.out.println("[clse] "+x);}});
+            c5.setConnector(new AdbClient.Connector(){
+                public AdbClient.Conn open(String host,int port) throws Exception{
+                    final int n=++connCount[0];
+                    final PipedInputStream sIn=new PipedInputStream(65536);
+                    final PipedOutputStream cOut=new PipedOutputStream(sIn);
+                    final PipedInputStream cIn=new PipedInputStream(65536);
+                    final PipedOutputStream sOut=new PipedOutputStream(cIn);
+                    Thread srv=new Thread(new Runnable(){public void run(){
+                        try{
+                            readMsg(sIn);
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000000,4096,
+                                "device::\0".getBytes("UTF-8")));sOut.flush();
+                            Object[] m=readMsg(sIn); int local=(Integer)m[1];
+                            if(n==1){
+                                sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,0,local,null));sOut.flush();
+                                Thread.sleep(200); sOut.close(); return;
+                            }
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_OKAY,7,local,null));sOut.flush();
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_WRTE,7,local,"MBAO2V2\n".getBytes("UTF-8")));sOut.flush();
+                            readMsg(sIn);
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_CLSE,7,local,null));sOut.flush();
+                        }catch(Throwable e){e.printStackTrace();}
+                    }}); srv.setDaemon(true); srv.start();
+                    return new AdbClient.Conn(cIn,cOut,null);
+                }});
+            c5.connect("192.168.10.61",5555);
+            String out5=c5.exec("getprop ro.product.model");
+            assertTrue(out5.contains("MBAO2V2")&&connCount[0]==2,"CLSE-before-OKAY reconnect resend: "+out5.trim());
+            c5.close();
+        }
+        // --- HttpPush: command, scoring, ok-check, serve via pipes ---
+        {
+            String dlCmd=HttpPush.downloadCommand("http://192.168.10.98:12345/ab12/app.apk","/data/local/tmp/app.apk");
+            assertTrue(dlCmd.contains("busybox wget -O '/data/local/tmp/app.apk' 'http://192.168.10.98:12345/ab12/app.apk'"),"http dl cmd busybox first");
+            assertTrue(dlCmd.contains("|| wget -O")&&dlCmd.contains("|| curl -L -o")&&dlCmd.contains("[dl-exit:$?]"),"http dl cmd fallbacks");
+            assertTrue(HttpPush.scoreIp("wlan0","192.168.10.98")>HttpPush.scoreIp("rmnet0","10.0.0.2"),"http ip score wlan>cellular");
+            assertTrue(HttpPush.scoreIp("wlan0","169.254.1.2")<0,"http ip link-local rejected");
+            assertTrue(HttpPush.downloadOk("[dl-exit:0]",12345,""),"http dl ok exit0");
+            assertTrue(HttpPush.downloadOk("",12345,"-rw-r--r-- 12345 app.apk"),"http dl ok size match");
+            assertTrue(!HttpPush.downloadOk("[dl-exit:1]",12345,"-rw-r--r-- 999 app.apk"),"http dl not ok");
+            final byte[] apk=new byte[100000]; new Random(3).nextBytes(apk);
+            final int[] lastPct={-1};
+            HttpPush hp=new HttpPush(apk,"app.apk",new HttpPush.Listener(){
+                public void onProgress(int pct,long sent,long total){lastPct[0]=pct;}
+                public void onLog(String s){System.out.println("[http-test] "+s);}});
+            hp.token="testtoken123";
+            String req="GET /testtoken123/app.apk HTTP/1.1\r\nHost: phone\r\nUser-Agent: Wget\r\n\r\n";
+            ByteArrayOutputStream resp=new ByteArrayOutputStream();
+            hp.handle(new ByteArrayInputStream(req.getBytes("UTF-8")),resp);
+            byte[] all=resp.toByteArray();
+            String head=new String(all,0,Math.min(200,all.length),"UTF-8");
+            assertTrue(head.startsWith("HTTP/1.1 200 OK")&&head.contains("Content-Length: 100000"),"http serve 200+length");
+            int sep=head.indexOf("\r\n\r\n");
+            assertTrue(Arrays.equals(Arrays.copyOfRange(all,sep+4,all.length),apk),"http serve bytes identical");
+            assertTrue(hp.servedBytes()==100000&&hp.awaitServed(100)&&lastPct[0]==100,"http served complete pct100");
+            // wrong token -> 404, nothing served
+            HttpPush hp2=new HttpPush(apk,"app.apk",null); hp2.token="righttoken";
+            ByteArrayOutputStream resp2=new ByteArrayOutputStream();
+            hp2.handle(new ByteArrayInputStream("GET /wrong/app.apk HTTP/1.1\r\n\r\n".getBytes("UTF-8")),resp2);
+            assertTrue(new String(resp2.toByteArray(),"UTF-8").contains("404")&&hp2.servedBytes()==-1,"http wrong token 404");
+        }
         System.out.println("ALL TESTS PASSED");
     }
 }

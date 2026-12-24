@@ -135,6 +135,7 @@ public class MainActivity extends Activity {
                     if(w==0)deleteSelectedScript(); else if(w==1)exportSelectedScript(); else shareSelectedScript();}}).show();}}));
         col.addView(srow,margins(new LinearLayout.LayoutParams(-1,-2),6,0));
         buildScriptButtons();
+        handler.postDelayed(adbKeepalive,20000);
 
         scroll=new ScrollView(this); scroll.setBackground(rounded(DARK,14));
         outputTv=new TextView(this); outputTv.setTextColor(0xFFE8F2F8); outputTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,13);
@@ -276,10 +277,21 @@ public class MainActivity extends Activity {
     private void setStatus(final String s){
         handler.post(new Runnable(){public void run(){
             statusTv.setText(s);
-            boolean fail=s.contains("失败")||s.contains("无响应");
-            statusTv.setTextColor(isConnected()?GREEN:fail?RED:MUTED);
+            boolean fail=s.contains("失败")||s.contains("无响应")||s.contains("已断开");
+            statusTv.setTextColor(fail?RED:isConnected()?GREEN:MUTED);
             updateConnectLabel();}});
     }
+    /** ADB keepalive: ping every 20s while connected & idle; dead link turns status red. */
+    private final Runnable adbKeepalive=new Runnable(){public void run(){
+        final AdbClient a=adb;
+        if(a!=null&&a.connected&&!a.isBusy()){
+            new Thread(new Runnable(){public void run(){
+                if(!a.ping()&&adb==a&&!a.connected)
+                    setStatus("ADB 已断开（保活无响应），点连接重连");
+            }}).start();
+        }
+        handler.postDelayed(this,20000);
+    }};
     private void saveHistory(String ip){
         String h=prefs.getString("history","");
         List<String> list=new ArrayList<String>();
@@ -318,6 +330,13 @@ public class MainActivity extends Activity {
                 if(mode){
                     adb=new AdbClient(loadOrCreateKey(),new AdbClient.Listener(){
                         public void onLog(String s){append("[ADB] "+s+"\n");}});
+                    final AdbClient a=adb;
+                    adb.setStateListener(new AdbClient.StateListener(){
+                        public void onState(boolean c,String why){
+                            if(adb!=a) return;
+                            if(c) setStatus("ADB 已连接 "+a.host()+":"+a.port());
+                            else setStatus("ADB 已断开："+why+"（再发命令会自动重连）");
+                        }});
                     adb.connect(ip,port);
                     if(gen==connectGen) setStatus("ADB 已连接 "+ip+":"+port);
                 }else{
@@ -421,13 +440,17 @@ public class MainActivity extends Activity {
         new Thread(new Runnable(){public void run(){
             try{
                 if(adbMode){
-                    if(adb==null||!adb.connected){append("[ADB 未连接]\n");return;}
-                    append(adb.exec(cmd));
+                    if(adb==null){append("[ADB 未连接] 先点连接\n");return;}
+                    append(adb.exec(cmd)); // dead link: auto-reconnect once + resend inside
                 }else{
                     if(telnet==null||!telnet.isConnected()){append("[Telnet 未连接]\n");return;}
                     telnet.send(cmd+"\r\n");
                 }
-            }catch(Exception e){append("[发送失败] "+e+"\n");}
+            }catch(Exception e){
+                append("[发送失败] "+e+"\n");
+                if(adbMode&&adb!=null&&!adb.connected)
+                    setStatus("ADB 已断开：发送失败 "+e.getMessage());
+            }
         }}).start();
     }
     // ---- scripts ----
@@ -585,8 +608,13 @@ public class MainActivity extends Activity {
         }catch(Exception e){append("[分享失败] "+e+"\n");}
     }
     private boolean adbReadyForInstall(){
-        if(!adbMode){append("[提示] 装APK 在 ADB 页用，先切 ADB 并连接盒子\n");setMode(true);return false;}
-        if(adb==null||!adb.connected){append("[提示] ADB 未连接，先连盒子 ADB（默认5555）再装 APK\n");return false;}
+        boolean adbOk=adb!=null&&(adb.connected||adb.host()!=null);
+        boolean telOk=telnet!=null&&telnet.isConnected();
+        if(!adbOk&&!telOk){
+            append("[提示] 先连盒子 ADB（默认5555）或 Telnet，再装 APK\n");
+            if(!adbMode)setMode(true);
+            return false;
+        }
         return true;
     }
     private void installApkMenu(){
@@ -688,16 +716,75 @@ public class MainActivity extends Activity {
             }catch(Exception e){append("[装APK失败] "+e+"；路径读不到时改用选文件\n");}
         }}).start();
     }
-    /** Push stream to box tmp dir and pm install -r, with progress via AdbClient log. */
+    /**
+     * Install APK: HTTP pull first (phone serves, box wget — old adbd sync/shell
+     * push breaks too easily), fall back to ADB sync push. Works via ADB shell
+     * or Telnet shell, whichever is connected.
+     */
     private void installFromStream(InputStream in,String label,long size) throws Exception{
         String remote=ApkInstall.remoteTmpPath(label);
-        append("[上传] "+label+(size>0?" ("+(size/1024)+"KB)":"")+" -> "+remote+"\n");
-        try{ adb.push(in,remote,size); } finally { try{in.close();}catch(Exception ignored){} }
+        byte[] data;
+        try{
+            ByteArrayOutputStream bos=new ByteArrayOutputStream(size>0?(int)Math.min(size,1<<26):1<<20);
+            byte[] buf=new byte[65536]; int r;
+            while((r=in.read(buf))>0){
+                bos.write(buf,0,r);
+                if(bos.size()>256L*1024*1024) throw new IOException("APK 太大（>256MB）");
+            }
+            data=bos.toByteArray();
+        }finally{ try{in.close();}catch(Exception ignored){} }
+        append("[上传] "+label+" ("+(data.length/1024)+"KB) -> "+remote+"\n");
+        boolean delivered=false;
+        // 1) HTTP pull
+        HttpPush http=new HttpPush(data,ApkInstall.fileName(remote),new HttpPush.Listener(){
+            public void onProgress(int pct,long sent,long total){
+                append("[http] 发送 "+pct+"% ("+(sent/1024)+"/"+(total/1024)+"KB)\n");}
+            public void onLog(String s){ append(s+"\n"); }});
+        try{
+            String url=http.start();
+            if(url==null){
+                append("[http] 找不到手机局域网 IP，跳过 HTTP 推送\n");
+            }else{
+                String cmd=HttpPush.downloadCommand(url,remote);
+                String dlOut="";
+                if(adb!=null&&(adb.connected||adb.host()!=null)){
+                    try{ dlOut=adb.exec(cmd); append(dlOut); }
+                    catch(Exception e){
+                        append("[http] ADB 下载命令异常: "+e.getMessage()+"（看文件是否已下完）\n");
+                    }
+                    String ls="";
+                    try{ ls=adb.exec("ls -l "+ApkInstall.shellQuote(remote)+" 2>&1"); }catch(Exception ignored){}
+                    delivered=HttpPush.downloadOk(dlOut,data.length,ls)
+                        && http.awaitServed(3000);
+                    if(!delivered) append("[http] 下载未确认完成 ls="+ls.trim()+"\n");
+                }else if(telnet!=null&&telnet.isConnected()){
+                    append("[http] 经 Telnet 让盒子下载…\n");
+                    telnet.send(cmd+"\r\n");
+                    delivered=http.awaitServed(120000);
+                    if(delivered) Thread.sleep(1000); // let wget flush/close file
+                }
+            }
+        }catch(Exception e){
+            append("[http] 推送失败: "+e.getMessage()+"\n");
+        }finally{ http.stop(); }
+        // 2) ADB sync/shell push fallback
+        if(!delivered){
+            if(adb==null||adb.host()==null)
+                throw new IOException("HTTP 推送未成功且 ADB 未连接，无法回退 sync 推送");
+            append("[上传] HTTP 未成功，回退 ADB sync 推送…\n");
+            adb.push(new ByteArrayInputStream(data),remote,data.length);
+        }
+        // 3) pm install
         append("[安装中] pm install -r "+remote+"\n");
-        String out=adb.exec(ApkInstall.pmInstallCommand(remote));
-        append(out);
-        append(ApkInstall.installSucceeded(out)?"[安装成功] "+ApkInstall.fileName(label)+"\n"
-            :"[安装未成功] 看上面 pm 输出（签名冲突/版本降级/空间不足等）\n");
+        if(adb!=null&&(adb.connected||adb.host()!=null)){
+            String out=adb.exec(ApkInstall.pmInstallCommand(remote));
+            append(out);
+            append(ApkInstall.installSucceeded(out)?"[安装成功] "+ApkInstall.fileName(label)+"\n"
+                :"[安装未成功] 看上面 pm 输出（签名冲突/版本降级/空间不足等）\n");
+        }else if(telnet!=null&&telnet.isConnected()){
+            telnet.send(ApkInstall.pmInstallCommand(remote)+"\r\n");
+            append("[已经 Telnet 发出安装命令，看终端输出 Success/Failure]\n");
+        }else throw new IOException("文件已送达但 ADB/Telnet 都断了，手动 pm install -r "+remote);
     }
     private long querySize(Uri uri){
         Cursor c=null;
@@ -763,6 +850,7 @@ public class MainActivity extends Activity {
         FileOutputStream o=new FileOutputStream(f);o.write(b);o.close();
     }
     @Override protected void onDestroy(){
+        handler.removeCallbacks(adbKeepalive);
         if(telnet!=null)telnet.close(); if(adb!=null)adb.close(); super.onDestroy();
     }
 }
