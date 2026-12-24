@@ -75,3 +75,11 @@
   盒子能访问手机 IP（关手机代理/VPN 的局域网拦截）。
 - 离线测试 139 项全过：新增断链自动重连重发（状态绿→红→绿）、CLSE 拒绝重连、
   保活 ping、HTTP 服务字节一致/错 token 404/下载命令链/IP 挑选。
+
+## 2.2 在线更新
+- 启动自动检查（可关）+ 底部「更新」/点版本号手动检查，拉 GitHub Releases
+  `releases/latest/download/update.json`（versionCode/versionName/apkUrl/sha256）。
+- 有新版弹窗确认后下载 APK，校验 sha256 + 包名 + 签名证书与当前版本一致，
+  才拉起系统安装器覆盖升级；未授权「安装未知应用」会跳设置页。
+- 自动检查开关在「更新」弹窗里，存 SharedPreferences。
+- 离线测试新增 update.json 解析/isNewer/sha256/拒绝 http 与坏 sha。

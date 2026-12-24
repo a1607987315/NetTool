@@ -43,6 +43,10 @@ public class MainActivity extends Activity {
         try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
         catch(Exception e){return "?";}
     }
+    private int appVersionCode(){
+        try{return getPackageManager().getPackageInfo(getPackageName(),0).versionCode;}
+        catch(Exception e){return 0;}
+    }
     private int dp(int v){return (int)(v*getResources().getDisplayMetrics().density+0.5f);}
     private GradientDrawable rounded(int color,int radius){
         GradientDrawable g=new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(radius)); return g;
@@ -67,6 +71,7 @@ public class MainActivity extends Activity {
         titleRow.addView(title,new LinearLayout.LayoutParams(0,-2,1));
         TextView verTv=tv("v"+appVersion(),13,true); verTv.setSingleLine(true); verTv.setTextColor(BLUE);
         verTv.setBackground(rounded(GREY,10)); verTv.setPadding(dp(8),dp(3),dp(8),dp(3));
+        verTv.setOnClickListener(new View.OnClickListener(){public void onClick(View v){updateDialog();}});
         titleRow.addView(verTv,new LinearLayout.LayoutParams(-2,-2));
         col.addView(titleRow);
         TextView hint=tv("Telnet 登录开 adbd，再切 ADB 连同一 IP",12,false);
@@ -163,12 +168,15 @@ public class MainActivity extends Activity {
             if(adbMode) sendCmd("logcat -d -t 200"); else append("[提示] logcat 在 ADB 页用\n");}}));
         addWeighted(row2,btn("装APK",new View.OnClickListener(){public void onClick(View v){installApkMenu();}}));
         addWeighted(row2,btn("ADB密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}));
+        addWeighted(row2,btn("更新",new View.OnClickListener(){public void onClick(View v){updateDialog();}}));
         addWeighted(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}));
         col.addView(row2,margins(new LinearLayout.LayoutParams(-1,dp(44)),6,0));
 
         setContentView(col);
         setMode(false);
-        append("NetTool 1.6。不知道盒子 Telnet 是哪个端口先点「探测」扫常见端口（23/3000/2323/5555…），以收到回显为准，点结果自动填端口。连接收到回显才算连上，无响应会报错。登录后点「开ADB」，再切 ADB（默认5555）。ADB 连上后点「装APK」可选文件、填手机本地路径或盒子路径自动安装。\n");
+        if(prefs.getBoolean("auto_update",true))
+            handler.postDelayed(new Runnable(){public void run(){checkUpdate(false);}},2000);
+        append("NetTool "+appVersion()+"。不知道盒子 Telnet 是哪个端口先点「探测」扫常见端口（23/3000/2323/5555…），以收到回显为准，点结果自动填端口。连接收到回显才算连上，无响应会报错。登录后点「开ADB」，再切 ADB（默认5555）。ADB 连上后点「装APK」可选文件、填手机本地路径或盒子路径自动安装。\n");
     }
 
     private void zteCalcDialog(){
@@ -848,6 +856,112 @@ public class MainActivity extends Activity {
     }
     private void writeFile(File f,byte[] b) throws Exception{
         FileOutputStream o=new FileOutputStream(f);o.write(b);o.close();
+    }
+    // ---- online update (GitHub Releases update.json) ----
+    private volatile boolean updateBusy=false;
+    private void updateDialog(){
+        final boolean auto=prefs.getBoolean("auto_update",true);
+        new AlertDialog.Builder(this).setTitle("在线更新（当前 v"+appVersion()+"）")
+            .setItems(new String[]{"检查更新",auto?"关闭自动检查（当前：开）":"打开自动检查（当前：关）"},
+            new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
+                if(w==0) checkUpdate(true);
+                else{
+                    prefs.edit().putBoolean("auto_update",!auto).apply();
+                    append("[更新] 自动检查已"+(!auto?"打开，启动时检查":"关闭，点「更新」手动检查")+"\n");
+                }}}).show();
+    }
+    private void checkUpdate(final boolean manual){
+        if(updateBusy){ if(manual)append("[更新] 正在检查/下载中…\n"); return; }
+        updateBusy=true;
+        if(manual)append("[更新] 检查中…\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                final Updater.Info info=Updater.fetch(Updater.UPDATE_URL);
+                if(Updater.isNewer(info,appVersionCode())){
+                    handler.post(new Runnable(){public void run(){
+                        new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("有新版本 v"+info.versionName)
+                            .setMessage("当前 v"+appVersion()+"，新版 v"+info.versionName+"。下载后校验再安装？")
+                            .setPositiveButton("下载安装",new DialogInterface.OnClickListener(){
+                                public void onClick(DialogInterface d,int w){downloadUpdate(info);}})
+                            .setNegativeButton("稍后",new DialogInterface.OnClickListener(){
+                                public void onClick(DialogInterface d,int w){updateBusy=false;}})
+                            .setOnCancelListener(new DialogInterface.OnCancelListener(){
+                                public void onCancel(DialogInterface d){updateBusy=false;}})
+                            .show();}});
+                }else{
+                    updateBusy=false;
+                    if(manual)append("[更新] 已是最新 v"+appVersion()+"\n");
+                }
+            }catch(Exception e){
+                updateBusy=false;
+                append("[更新] 检查失败: "+e.getMessage()+"（网络/代理问题可稍后手动重试）\n");
+            }
+        }}).start();
+    }
+    private void downloadUpdate(final Updater.Info info){
+        append("[更新] 下载 v"+info.versionName+" …\n");
+        new Thread(new Runnable(){public void run(){
+            try{
+                File dir=new File(getCacheDir(),"update"); dir.mkdirs();
+                final File apk=new File(dir,"NetTool-"+info.versionName+".apk");
+                String sha=Updater.download(info.apkUrl,apk,new Updater.Progress(){
+                    public void onProgress(int pct,long done,long total){
+                        append("[更新] 下载 "+pct+"% ("+(done/1024)+"/"+(total/1024)+"KB)\n");}});
+                if(!sha.equals(info.sha256))
+                    throw new IOException("sha256 校验不通过，已中止安装");
+                append("[更新] sha256 校验通过\n");
+                verifyApk(apk);
+                handler.post(new Runnable(){public void run(){launchInstall(apk);}});
+            }catch(Exception e){
+                append("[更新] 下载/校验失败: "+e.getMessage()+"\n");
+            }finally{ updateBusy=false; }
+        }}).start();
+    }
+    /** Package name + signing certificate must match the installed app. */
+    private void verifyApk(File apk) throws Exception{
+        android.content.pm.PackageManager pm=getPackageManager();
+        int flags=Build.VERSION.SDK_INT>=28
+            ? android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+            : android.content.pm.PackageManager.GET_SIGNATURES;
+        android.content.pm.PackageInfo pi=pm.getPackageArchiveInfo(apk.getAbsolutePath(),flags);
+        if(pi==null) throw new IOException("APK 解析失败");
+        if(!getPackageName().equals(pi.packageName))
+            throw new IOException("包名不对: "+pi.packageName);
+        String mine=signDigest(pm.getPackageInfo(getPackageName(),flags));
+        String theirs=signDigest(pi);
+        if(mine.length()==0||!mine.equals(theirs))
+            throw new IOException("签名与当前版本不一致，已中止安装");
+        append("[更新] 包名+签名校验通过\n");
+    }
+    private String signDigest(android.content.pm.PackageInfo pi){
+        try{
+            byte[] cert=null;
+            if(Build.VERSION.SDK_INT>=28&&pi.signingInfo!=null){
+                android.content.pm.Signature[] s=pi.signingInfo.getApkContentsSigners();
+                if(s!=null&&s.length>0) cert=s[0].toByteArray();
+            }else if(pi.signatures!=null&&pi.signatures.length>0){
+                cert=pi.signatures[0].toByteArray();
+            }
+            return cert==null?"":Updater.sha256Hex(cert);
+        }catch(Exception e){return "";}
+    }
+    private void launchInstall(File apk){
+        if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
+            append("[更新] 需要允许 NetTool 安装未知应用，跳设置打开后重新点更新\n");
+            try{
+                Intent i=new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:"+getPackageName()));
+                startActivity(i);
+            }catch(Exception e){append("[更新] 打开设置失败: "+e+"\n");}
+            return;
+        }
+        Uri uri=Uri.parse("content://"+ScriptProvider.AUTHORITY+"/"+Uri.encode(apk.getName()));
+        Intent i=new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(uri,"application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
+        try{ startActivity(i); append("[更新] 已拉起安装器，点安装覆盖升级\n"); }
+        catch(Exception e){ append("[更新] 拉起安装器失败: "+e+"\n"); }
     }
     @Override protected void onDestroy(){
         handler.removeCallbacks(adbKeepalive);

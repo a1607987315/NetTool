@@ -490,6 +490,19 @@ public class TestMain{
             hp2.handle(new ByteArrayInputStream("GET /wrong/app.apk HTTP/1.1\r\n\r\n".getBytes("UTF-8")),resp2);
             assertTrue(new String(resp2.toByteArray(),"UTF-8").contains("404")&&hp2.servedBytes()==-1,"http wrong token 404");
         }
+        // --- Updater: update.json parse / newer / sha256 ---
+        {
+            String json="{\"versionCode\": 13, \"versionName\": \"2.2\", \"apkUrl\": \"https://github.com/a1607987315/NetTool/releases/latest/download/NetTool.apk\", \"sha256\": \"96787aa38c8bb822dac9e7c30bde68c718f62ff9dd2c3442cc8518c145683af2\"}";
+            Updater.Info uinfo=Updater.parse(json);
+            assertTrue(uinfo.versionCode==13&&uinfo.versionName.equals("2.2")&&uinfo.apkUrl.endsWith("NetTool.apk"),"updater parse fields");
+            assertTrue(Updater.isNewer(uinfo,12)&&!Updater.isNewer(uinfo,13)&&!Updater.isNewer(uinfo,14),"updater isNewer");
+            assertTrue(Updater.sha256Hex("abc".getBytes("UTF-8"))
+                .equals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),"updater sha256 abc");
+            boolean bad=false;
+            try{Updater.parse("{\"versionCode\":13,\"versionName\":\"2.2\",\"apkUrl\":\"http://x/y.apk\",\"sha256\":\"abc\"}");}
+            catch(Exception e){bad=true;}
+            assertTrue(bad,"updater rejects http/bad sha");
+        }
         System.out.println("ALL TESTS PASSED");
     }
 }
