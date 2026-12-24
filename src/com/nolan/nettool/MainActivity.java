@@ -161,6 +161,7 @@ public class MainActivity extends Activity {
         addWeighted(row2,btn("logcat",new View.OnClickListener(){public void onClick(View v){
             if(adbMode) sendCmd("logcat -d -t 200"); else append("[提示] logcat 在 ADB 页用\n");}}));
         addWeighted(row2,btn("装APK",new View.OnClickListener(){public void onClick(View v){installApkMenu();}}));
+        addWeighted(row2,btn("ADB密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}));
         addWeighted(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}));
         col.addView(row2,margins(new LinearLayout.LayoutParams(-1,dp(44)),6,0));
 
@@ -169,6 +170,27 @@ public class MainActivity extends Activity {
         append("NetTool 1.6。不知道盒子 Telnet 是哪个端口先点「探测」扫常见端口（23/3000/2323/5555…），以收到回显为准，点结果自动填端口。连接收到回显才算连上，无响应会报错。登录后点「开ADB」，再切 ADB（默认5555）。ADB 连上后点「装APK」可选文件、填手机本地路径或盒子路径自动安装。\n");
     }
 
+    private void zteCalcDialog(){
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(16),dp(8),dp(16),dp(8));
+        final EditText macEt=edit(prefs.getString("zte_mac",""),"MAC 地址，如 AA:BB:CC:DD:EE:FF");
+        final EditText randEt=edit("","随机码（带C自动选20180207档）");
+        final TextView result=tv("",20,true);
+        box.addView(macEt); box.addView(randEt); box.addView(result);
+        new AlertDialog.Builder(this).setTitle("中兴 ADB 动态密码").setView(box)
+            .setPositiveButton("计算",null)
+            .setNegativeButton("关闭",null).show()
+            .getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener(){
+                public void onClick(View v){
+                    try{
+                        String mac=macEt.getText().toString(), rand=randEt.getText().toString().trim();
+                        if(mac.trim().length()==0||rand.length()==0){result.setText("MAC 和随机码都要填");return;}
+                        prefs.edit().putString("zte_mac",ZteAdbCalc.normalizeMac(mac)).apply();
+                        int pwd=ZteAdbCalc.calc(mac,rand);
+                        result.setText("动态密码："+pwd+"\n（"+ZteAdbCalc.tier(rand)+" 档，填到盒子选授权时间后打开ADB）");
+                        append("[中兴ADB密码] 已计算，填到盒子动态密码框\n");
+                    }catch(Exception e){result.setText("计算失败："+e.getMessage());}
+                }});
+    }
     private void addWeighted(LinearLayout row,View v){
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(44),1);
         if(row.getChildCount()>0) lp.setMargins(dp(6),0,0,0);
