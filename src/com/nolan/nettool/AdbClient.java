@@ -15,6 +15,7 @@ public final class AdbClient {
     // Old adbd (Android 4.4 boxes) expects classic version + real checksum.
     private static final int VERSION=0x01000000, MAXDATA=4096;
     private int peerMax=4096; public String lastHeaderHex="";
+    private boolean loggedSkipChecksum=false;
     private String host; private int port;
 
     public interface Listener { void onLog(String s); }
@@ -82,7 +83,8 @@ public final class AdbClient {
         lastHeaderHex=hex(h);
         // Accept data_check=0 (skip-checksum peers) instead of failing.
         if(s!=sum && sum!=0) throw new IOException("bad adb checksum hdr="+hex(h)+" calc="+s);
-        if(sum==0 && s!=0) log("[adb] peer data_check=0 (skip-checksum) hdr="+hex(h));
+        if(sum==0 && s!=0 && !loggedSkipChecksum){ loggedSkipChecksum=true;
+            log("[adb] peer data_check=0 (skip-checksum)，后续包不再逐条记日志"); }
         return m;
     }
     static String hex(byte[] b){StringBuilder sb=new StringBuilder();for(byte x:b)sb.append(String.format("%02x",x&0xff));return sb.toString();}
@@ -93,7 +95,18 @@ public final class AdbClient {
     }
 
     public void connect(String host,int port) throws Exception{
-        this.host=host; this.port=port;
+        try{ connectInner(host,port); }
+        catch(Exception e){
+            // A failed attempt must not leave host set: the UI treats
+            // host!=null as "connected (auto-reconnectable)", so a stale
+            // host made disconnect/failure look connected and skipped
+            // the not-connected prompt. Dead-link auto-reconnect keeps
+            // host via markDead(), which does not go through here.
+            this.host=null; connected=false; throw e;
+        }
+    }
+    private void connectInner(String host,int port) throws Exception{
+        this.host=host; this.port=port; loggedSkipChecksum=false;
         try{if(socket!=null)socket.close();}catch(Exception ignored){}
         try{if(closer!=null)closer.close();}catch(Exception ignored){}
         socket=null; closer=null; connected=false;
@@ -168,7 +181,13 @@ public final class AdbClient {
      * once and resend. Failure after output started is NOT resent (may have run).
      * Blocking; call off UI thread. Serialized against push/ping.
      */
-    public String exec(String command) throws Exception{
+    public String exec(String command) throws Exception{ return execTimeout(command,0); }
+    /** exec with a short socket timeout (guard/health probes): a stuck
+        command must not hold opLock for the default 120s while every
+        other tap queues behind it and the page looks dead. On timeout
+        the stream is desynced, so markDead runs and the next exec
+        reconnects. timeoutMs<=0 keeps the default. */
+    public String execTimeout(String command,int timeoutMs) throws Exception{
         synchronized(opLock){
             busy=true;
             try{
@@ -177,17 +196,24 @@ public final class AdbClient {
                     reconnect();
                 }
                 try{
+                    applyTimeout(timeoutMs);
                     return execOnce(command);
                 }catch(ExecFailure e){
                     markDead(e.getMessage());
                     if(!e.safeRetry || host==null) throw e;
                     log("发送失败（"+e.getMessage()+"），重连后重发…");
                     reconnect();
-                    try{ return execOnce(command); }
+                    try{ applyTimeout(timeoutMs); return execOnce(command); }
                     catch(ExecFailure e2){ markDead(e2.getMessage()); throw e2; }
                 }
-            }finally{ busy=false; }
+            }finally{
+                try{ applyTimeout(0); }catch(Exception ignored){}
+                busy=false;
+            }
         }
+    }
+    private void applyTimeout(int timeoutMs) throws IOException{
+        if(socket!=null) socket.setSoTimeout(timeoutMs>0?timeoutMs:120000);
     }
 
     private String execOnce(String command) throws Exception{
@@ -195,15 +221,27 @@ public final class AdbClient {
         try{ send(CMD_OPEN,local,0,("shell:"+command+"\0").getBytes("UTF-8")); }
         catch(IOException e){ throw new ExecFailure(e,true); }
         StringBuilder sb=new StringBuilder(); int remote=0; boolean opened=false;
+        boolean truncated=false;
         while(true){
             Msg m;
             try{ m=readMsg(); }
             catch(IOException e){ throw new ExecFailure(e,!opened&&sb.length()==0); }
-            if(m.arg1!=local) continue; // stale stream from earlier command
+            if(m.arg1!=local){
+                // stale stream from an earlier command: ack/close it so the
+                // peer window never fills up and stalls the live stream
+                try{
+                    if(m.cmd==CMD_WRTE) send(CMD_OKAY,m.arg1,m.arg0,null);
+                    else if(m.cmd==CMD_CLSE) send(CMD_CLSE,m.arg1,m.arg0,null);
+                }catch(Exception ignored){}
+                continue;
+            }
             if(m.cmd==CMD_OKAY){ remote=m.arg0; opened=true; }
             else if(m.cmd==CMD_WRTE){
                 remote=m.arg0; opened=true;
-                sb.append(new String(m.data,"UTF-8"));
+                // cap collected output (logcat/dumpsys floods) but keep
+                // acking and draining so the link stays healthy
+                if(sb.length()<12*1024*1024) sb.append(new String(m.data,"UTF-8"));
+                else truncated=true;
                 try{ send(CMD_OKAY,local,remote,null); }
                 catch(IOException e){ throw new ExecFailure(e,false); }
             } else if(m.cmd==CMD_CLSE){
@@ -212,14 +250,24 @@ public final class AdbClient {
                 break;
             }
         }
+        if(truncated) sb.append("\n[输出过大，已截断显示，连接未断]\n");
         return sb.toString();
     }
 
-    /** Keepalive probe: true if link answers; dead link auto-reconnects via exec(). */
+    /** Keepalive probe: true if link answers. A single abort/Broken pipe
+        mid-ping used to mark the link dead for good; echo is idempotent,
+        so retry once — the second exec reconnects first if needed. */
     public boolean ping(){
         if(busy) return connected;
-        try{ return exec("echo __nettool_ping__").contains("__nettool_ping__"); }
-        catch(Exception e){ return false; }
+        for(int i=0;i<2;i++){
+            try{
+                if(exec("echo __nettool_ping__").contains("__nettool_ping__")) return true;
+            }catch(Exception e){
+                if(host==null) return false;
+                try{ Thread.sleep(500); }catch(Exception ignored){}
+            }
+        }
+        return connected;
     }
 
     /** Push a stream to remote path. Tries sync:, falls back to shell cat. Blocking. */
@@ -367,7 +415,7 @@ public final class AdbClient {
         o.write(id.getBytes("UTF-8"));
         o.write(len&0xff);o.write((len>>8)&0xff);o.write((len>>16)&0xff);o.write((len>>24)&0xff);
     }
-    public void close(){ connected=false;
+    public void close(){ connected=false; host=null; // explicit disconnect: forget target
         try{if(socket!=null)socket.close();}catch(Exception ignored){}
         try{if(closer!=null)closer.close();}catch(Exception ignored){}
         socket=null; closer=null; }
