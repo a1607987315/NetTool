@@ -25,9 +25,9 @@ public final class PortProbe {
         }
         public String label(){
             switch(kind){
-                case TELNET: return "Telnet/shell 有回显";
-                case ADB: return "ADB 已开可连";
-                case ADB_AUTH: return "ADB 已开，需盒子授权确认";
+                case TELNET: return "唤醒通道/终端 有回显";
+                case ADB: return "调试通道 已开可连";
+                case ADB_AUTH: return "调试通道 已开，需盒子授权确认";
                 case HTTP: return "HTTP 服务";
                 case DATA: return "有数据回显（未知协议）";
                 case SILENT: return "仅TCP通无回显（疑似代理假连接/未开服务）";
@@ -175,7 +175,7 @@ public final class PortProbe {
         out.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000001,256*1024,
             "host::\0".getBytes("UTF-8"))); out.flush();
         byte[] data=readAdbMsg(s,in,1200);
-        if(data==null) return new Result(port,Kind.CLOSED,"ADB未开/连接被关",System.currentTimeMillis()-t0);
+        if(data==null) return new Result(port,Kind.CLOSED,"调试通道未开/连接被关",System.currentTimeMillis()-t0);
         if(data.length==0) return new Result(port,Kind.SILENT,"",System.currentTimeMillis()-t0);
         Object[] m=parseAdb(data);
         if(m==null){ // port answered but it is not ADB

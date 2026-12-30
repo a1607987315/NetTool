@@ -13,10 +13,10 @@ public final class ScriptStore {
 
     public static List<Script> defaults() {
         List<Script> l = new ArrayList<Script>();
-        l.add(new Script("开ADB5555", "setprop service.adb.tcp.port 5555\nstop adbd\nstart adbd"));
+        l.add(new Script("开调试5555", "setprop service.adb.tcp.port 5555\nstop adbd\nstart adbd"));
         l.add(new Script("查IP", "ifconfig\nip addr"));
         l.add(new Script("查进程", "ps"));
-        l.add(new Script("重启adbd", "stop adbd\nstart adbd"));
+        l.add(new Script("重启调试", "stop adbd\nstart adbd"));
         l.add(new Script("看logcat尾部", "logcat -d -t 200"));
         return l;
     }
@@ -80,7 +80,7 @@ public final class ScriptStore {
         return "sh -c '" + body.replace("'", "'\\''") + "'";
     }
 
-    /** Safe file name for export/share, e.g. "开ADB5555.sh". */
+    /** Safe file name for export/share, e.g. "开调试5555.sh". */
     public static String fileName(String name) {
         String n = name == null ? "" : name.trim().replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
         if (n.length() == 0) n = "script";

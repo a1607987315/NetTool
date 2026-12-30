@@ -5,6 +5,7 @@ import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.KeyPair;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Minimal wireless ADB client: CNXN/AUTH handshake, shell: exec, sync: push. Pure Java. */
 public final class AdbClient {
@@ -37,7 +38,9 @@ public final class AdbClient {
     public volatile boolean connected=false;
     public String banner="";
     /** Serializes exec/push/ping so concurrent taps can't interleave on one socket. */
-    private final Object opLock=new Object();
+    private final ReentrantLock opLock=new ReentrantLock();
+    private volatile long lastActivityMs=0;
+    public long lastActivityMs(){ return lastActivityMs; }
     private volatile boolean busy=false;
     public boolean isBusy(){ return busy; }
     public String host(){ return host; } public int port(){ return port; }
@@ -56,6 +59,12 @@ public final class AdbClient {
         socket=null; closer=null;
         if(was){ log("连接已断开: "+why); notifyState(false,why); }
     }
+
+    /** Peer adbd is being restarted (e.g. via Telnet 开ADB): the old
+        socket is doomed even if TCP hasn't noticed yet. Drop it now so
+        the supervisor reconnects to the new adbd instead of pinging a
+        half-dead link. Target host/port are kept for reconnect. */
+    public void forceDead(String why){ markDead(why); }
 
     static final class Msg{int cmd,arg0,arg1;byte[] data;}
 
@@ -76,36 +85,42 @@ public final class AdbClient {
         ByteBuffer buf=ByteBuffer.wrap(h); buf.order(ByteOrder.LITTLE_ENDIAN);
         Msg m=new Msg(); m.cmd=buf.getInt();m.arg0=buf.getInt();m.arg1=buf.getInt();
         int len=buf.getInt(); int sum=buf.getInt(); int magic=buf.getInt();
-        if(magic!=(m.cmd^0xffffffff)) throw new IOException("bad adb magic cmd="+Integer.toHexString(m.cmd)+" magic="+Integer.toHexString(magic)+" len="+len);
-        if(len<0||len>4*1024*1024) throw new IOException("bad adb length "+len);
+        if(magic!=(m.cmd^0xffffffff)) throw new IOException("调试通道数据异常 magic cmd="+Integer.toHexString(m.cmd)+" magic="+Integer.toHexString(magic)+" len="+len);
+        if(len<0||len>4*1024*1024) throw new IOException("调试通道数据异常 length "+len);
         m.data=readFully(len);
         int s=0; for(byte b:m.data)s+=(b&0xff);
         lastHeaderHex=hex(h);
         // Accept data_check=0 (skip-checksum peers) instead of failing.
-        if(s!=sum && sum!=0) throw new IOException("bad adb checksum hdr="+hex(h)+" calc="+s);
+        if(s!=sum && sum!=0) throw new IOException("调试通道数据异常 checksum hdr="+hex(h)+" calc="+s);
         if(sum==0 && s!=0 && !loggedSkipChecksum){ loggedSkipChecksum=true;
-            log("[adb] peer data_check=0 (skip-checksum)，后续包不再逐条记日志"); }
+            log("[调试通道] peer data_check=0 (skip-checksum)，后续包不再逐条记日志"); }
         return m;
     }
     static String hex(byte[] b){StringBuilder sb=new StringBuilder();for(byte x:b)sb.append(String.format("%02x",x&0xff));return sb.toString();}
     private byte[] readFully(int n) throws IOException{
         byte[] b=new byte[n]; int off=0;
-        while(off<n){int r=in.read(b,off,n-off); if(r<0)throw new EOFException("adb closed"); off+=r;}
+        while(off<n){int r=in.read(b,off,n-off); if(r<0)throw new EOFException("调试通道已关闭"); off+=r;}
         return b;
     }
 
-    public void connect(String host,int port) throws Exception{
-        try{ connectInner(host,port); }
+    public void connect(String host,int port) throws Exception{ connect(host,port,60000,true); }
+    /** handshakeTimeoutMs bounds the CNXN/AUTH wait. Manual first connect
+        gets 60s (user may need to tap 允许 on the TV); supervisor
+        reconnects use a short timeout so a restarting adbd that accepts
+        TCP but never answers cannot stall recovery for 2 minutes.
+        clearTargetOnFail=false keeps host/port after a failed reconnect
+        attempt — clearing it was why one refused attempt during an
+        adbd restart permanently killed auto-reconnect. */
+    public void connect(String host,int port,int handshakeTimeoutMs,boolean clearTargetOnFail) throws Exception{
+        try{ connectInner(host,port,handshakeTimeoutMs); }
         catch(Exception e){
-            // A failed attempt must not leave host set: the UI treats
-            // host!=null as "connected (auto-reconnectable)", so a stale
-            // host made disconnect/failure look connected and skipped
-            // the not-connected prompt. Dead-link auto-reconnect keeps
-            // host via markDead(), which does not go through here.
-            this.host=null; connected=false; throw e;
+            // A failed MANUAL attempt must not leave host set: the UI
+            // treats host!=null as "connected (auto-reconnectable)".
+            if(clearTargetOnFail) this.host=null;
+            connected=false; throw e;
         }
     }
-    private void connectInner(String host,int port) throws Exception{
+    private void connectInner(String host,int port,int handshakeTimeoutMs) throws Exception{
         this.host=host; this.port=port; loggedSkipChecksum=false;
         try{if(socket!=null)socket.close();}catch(Exception ignored){}
         try{if(closer!=null)closer.close();}catch(Exception ignored){}
@@ -114,24 +129,39 @@ public final class AdbClient {
             Conn c=connector.open(host,port);
             in=c.in; out=c.out; closer=c.closer;
         }else{
-            socket=new Socket(); socket.connect(new InetSocketAddress(host,port),8000);
-            socket.setSoTimeout(120000); socket.setTcpNoDelay(true);
+            socket=new Socket(); socket.connect(new InetSocketAddress(host,port),5000);
+            socket.setSoTimeout(handshakeTimeoutMs>0?handshakeTimeoutMs:60000);
+            socket.setTcpNoDelay(true);
             socket.setKeepAlive(true);
             in=socket.getInputStream(); out=socket.getOutputStream();
         }
-        try{ handshake(); }
+        try{ handshake(); if(socket!=null) socket.setSoTimeout(120000); }
         catch(Exception e){ connected=false;
             try{if(socket!=null)socket.close();}catch(Exception ignored){}
             try{if(closer!=null)closer.close();}catch(Exception ignored){}
             socket=null; closer=null; throw e; }
-        notifyState(true,"ADB 已连接 "+host+":"+port);
+        notifyState(true,"调试通道 已连接 "+host+":"+port);
     }
-    /** Reconnect to the last host:port once. Returns false if no target known. */
+    /** Reconnect to the last host:port once, keeping the target even
+        when this attempt fails (adbd may still be restarting), so the
+        supervisor can keep retrying. Returns false if no target known. */
     public boolean reconnect() throws Exception{
         if(host==null) return false;
         log("自动重连 "+host+":"+port+" …");
-        connect(host,port);
+        connect(host,port,12000,false);
         return true;
+    }
+    /** Supervisor reconnect: only when no exec/push is in flight, so the
+        socket is never swapped under a running command. Returns false
+        when busy (caller retries on the next tick). */
+    public boolean reconnectIfIdle() throws Exception{
+        if(host==null) return false;
+        if(!opLock.tryLock()) return false;
+        try{
+            if(connected) return true;
+            busy=true;
+            try{ return reconnect(); } finally{ busy=false; }
+        } finally{ opLock.unlock(); }
     }
     /** For offline tests with piped streams. */
     public void connectStreams(InputStream i,OutputStream o) throws Exception{
@@ -142,11 +172,12 @@ public final class AdbClient {
         boolean sentKey=false;
         while(true){
             Msg m=readMsg();
-            log("[adb] hdr="+lastHeaderHex+" cmd="+Integer.toHexString(m.cmd)+" arg0="+m.arg0+" arg1="+m.arg1+" len="+m.data.length);
+            log("[调试通道] hdr="+lastHeaderHex+" cmd="+Integer.toHexString(m.cmd)+" arg0="+m.arg0+" arg1="+m.arg1+" len="+m.data.length);
             if(m.cmd==CMD_CNXN){
                 if(m.arg1>0) peerMax=m.arg1;
                 banner=new String(m.data,"UTF-8");
-                connected=true; log("ADB 已连接: "+banner.trim()); return;
+                connected=true; lastActivityMs=System.currentTimeMillis();
+                log("调试通道 已连接: "+banner.trim()); return;
             } else if(m.cmd==CMD_AUTH && m.arg0==AUTH_TOKEN){
                 if(!sentKey){
                     // try signature first
@@ -163,7 +194,7 @@ public final class AdbClient {
                 send(CMD_AUTH,AUTH_RSAPUBLICKEY,0,AdbCrypto.publicKeyPayload(keyPair,"nettool@nolan"));
                 sentKey=false; // after key, server should CNXN; if AUTH again loop will sign
             } else {
-                throw new IOException("unexpected adb cmd "+Integer.toHexString(m.cmd));
+                throw new IOException("调试通道意外数据 cmd "+Integer.toHexString(m.cmd));
             }
         }
     }
@@ -188,7 +219,8 @@ public final class AdbClient {
         the stream is desynced, so markDead runs and the next exec
         reconnects. timeoutMs<=0 keeps the default. */
     public String execTimeout(String command,int timeoutMs) throws Exception{
-        synchronized(opLock){
+        opLock.lock();
+        try{
             busy=true;
             try{
                 if(!connected){
@@ -210,7 +242,7 @@ public final class AdbClient {
                 try{ applyTimeout(0); }catch(Exception ignored){}
                 busy=false;
             }
-        }
+        } finally{ opLock.unlock(); }
     }
     private void applyTimeout(int timeoutMs) throws IOException{
         if(socket!=null) socket.setSoTimeout(timeoutMs>0?timeoutMs:120000);
@@ -251,6 +283,7 @@ public final class AdbClient {
             }
         }
         if(truncated) sb.append("\n[输出过大，已截断显示，连接未断]\n");
+        lastActivityMs=System.currentTimeMillis();
         return sb.toString();
     }
 
@@ -259,23 +292,25 @@ public final class AdbClient {
         so retry once — the second exec reconnects first if needed. */
     public boolean ping(){
         if(busy) return connected;
-        for(int i=0;i<2;i++){
-            try{
-                if(exec("echo __nettool_ping__").contains("__nettool_ping__")) return true;
-            }catch(Exception e){
-                if(host==null) return false;
-                try{ Thread.sleep(500); }catch(Exception ignored){}
-            }
-        }
+        try{
+            // Short timeout: a silently-dead link must be detected in
+            // seconds, not after the 120s default while holding opLock
+            // and queueing every tap behind the ping. On failure exec
+            // marks dead / reconnects+resends once; the supervisor in
+            // MainActivity keeps retrying after that.
+            if(execTimeout("echo __nettool_ping__",6000).contains("__nettool_ping__"))
+                return true;
+        }catch(Exception ignored){}
         return connected;
     }
 
     /** Push a stream to remote path. Tries sync:, falls back to shell cat. Blocking. */
     public void push(InputStream src,String remotePath,long total) throws Exception{
-        synchronized(opLock){ busy=true;
-        try{ pushLocked(src,remotePath,total); }
+        opLock.lock();
+        try{ busy=true; pushLocked(src,remotePath,total);
+            lastActivityMs=System.currentTimeMillis(); }
         catch(IOException e){ markDead(e.getMessage()); throw e; }
-        finally{ busy=false; } }
+        finally{ busy=false; opLock.unlock(); }
     }
     private void pushLocked(InputStream src,String remotePath,long total) throws Exception{
         if(!connected){

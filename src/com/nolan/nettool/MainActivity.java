@@ -7,10 +7,14 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.*;
 import android.net.Uri;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.wifi.WifiManager;
 import android.database.Cursor;
 import android.provider.OpenableColumns;
 import android.os.*;
-import android.text.InputType;
+import android.text.*;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
@@ -20,10 +24,43 @@ import java.security.spec.*;
 import java.util.*;
 
 public class MainActivity extends Activity {
-    private static final int BG=0xFFF3F5F9, CARD=0xFFFFFFFF, TEXT=0xFF141B2A, BLUE=0xFF2F6BFF,
-        GREY=0xFFEEF1F6, MUTED=0xFF8A94A6, GREEN=0xFF12A594, RED=0xFFE5484D, DARK=0xFF141B2A;
+    private static int BG=0xFFF2F2F5, CARD=0xFFFFFFFF, TEXT=0xFF191919, BLUE=0xFF2F7CF6,
+        GREY=0xFFEEF0F3, MUTED=0xFF8E9299, GREEN=0xFF2FB457, RED=0xFFF04438, DARK=0xFF191919;
+    private boolean darkMode=false;
+    private int themeMode=0; // 0 跟随系统 / 1 浅色 / 2 深色
+    private boolean systemDark(){
+        int m=getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        return m==android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+    private String themeModeLabel(){ return themeMode==1?"浅色":themeMode==2?"深色":"跟随系统"; }
+    // 深色下把浅色 pastel 底座/徽章换成深色低饱和版，集中一处适配，
+    // 免得每个图标/卡片单独漏改（工具页、应用管理截图同类问题）
+    private int adaptBg(int c){
+        if(!darkMode) return c;
+        switch(c){
+            case 0xFFE3EEFF: case 0xFFEAF2FF: return 0xFF24344D; // 蓝
+            case 0xFFDCE8FA: return 0xFF33415E; // 蓝按下
+            case 0xFFE4F6EA: return 0xFF1E3A2A; // 绿
+            case 0xFFFFF1DE: case 0xFFFFE1B8: return 0xFF3D2E1A; // 橙
+            case 0xFFF1E9FF: return 0xFF322A4D; // 紫
+            case 0xFFFFE8E5: return 0xFF422626; // 红
+            case 0xFFEEF0F3: return 0xFF2A2A33; // 灰
+            default: return c;
+        }
+    }
+    private int adaptFg(int c){
+        if(!darkMode) return c;
+        if(c==0xFF191919) return 0xFFE8EAED;
+        if(c==0xFF64748B||c==0xFF3A3F47) return 0xFFB9C0CC;
+        if(c==0xFFB3261E) return 0xFFFF9D94;
+        return c;
+    }
+    private void applyThemeColors(){
+        if(darkMode){ BG=0xFF121218; CARD=0xFF1E1E26; TEXT=0xFFF2F2F5; GREY=0xFF2A2A33; MUTED=0xFF9A9EA8; DARK=0xFF0D0D10; }
+        else{ BG=0xFFF2F2F5; CARD=0xFFFFFFFF; TEXT=0xFF191919; GREY=0xFFEEF0F3; MUTED=0xFF8E9299; DARK=0xFF191919; }
+    }
     private EditText ipEt, portEt, cmdEt;
-    private TextView statusTv, outputTv;
+    private TextView statusTv, outputTv, noteTv;
     private ScrollView scroll;
     private Button telnetTab, adbTab, connectBtn;
     private LinearLayout quickRow;
@@ -40,15 +77,30 @@ public class MainActivity extends Activity {
     private int selectedScript=-1;
     private LinearLayout scriptRow;
     private TextView scriptSelTv;
-    private View[] pages=new View[6]; private FrameLayout rootLayout; private View navView; private TextView appHintTv; private Button[] navBtns=new Button[4]; private int curPage=1;
+    private View[] pages=new View[6]; private FrameLayout rootLayout; private View navView; private TextView appHintTv; private View[] navBtns=new View[4]; private TextView[] navLabels=new TextView[4]; private ModuleIcon[] navIcons=new ModuleIcon[4]; private int curPage=1; private int pageReturn=0; // 非底栏页（系统日志等）返回的上级主页面
     private byte[] pendingPull=null; private String pendingPullName=""; private String pushDestDir="/sdcard/Download/";
     private ArrayAdapter<String> appAdapter; private List<String> appPkgs=new ArrayList<String>(); private boolean appSystem=false;
     private final Map<String,String> appLabels=new HashMap<String,String>();
     private volatile boolean desktopBusy=false; private volatile boolean keepaliveBusy=false;
+    // ADB 常连: once the user connects ADB (or opens it via Telnet) the
+    // supervisor keeps it alive — idle ping, auto-reconnect with backoff
+    // after adbd restarts/drops, Telnet re-kick as last resort — until
+    // the user explicitly taps 断开. Telnet and ADB coexist: connecting
+    // or cancelling one never closes the other.
+    private volatile boolean adbWanted=false, connectingMode=false;
+    private volatile String adbWantIp=null, telnetIp=null;
+    private volatile int adbWantPort=5555, adbReconnectFails=0;
+    private volatile long adbNextRetryMs=0, lastTelnetKickMs=0;
+    private PowerManager.WakeLock adbWakeLock;
+    private WifiManager.WifiLock adbWifiLock;
     private TextView deviceStatusTv;
+    private String appFilter="";
+    private List<View> toolItems=new ArrayList<View>();
+    private List<View> toolChrome=new ArrayList<View>();
+    private View toolQuickCard;
     // settings row subtitles, updated in place so toggling/saving never
     // rebuilds the settings page (rebuild reset its scroll to the top)
-    private TextView setAdbPortSub, setTelnetPortSub, setScanSub, setAutoUpdateSub;
+    private TextView setAdbPortSub, setTelnetPortSub, setScanSub, setAutoUpdateSub, setDarkSub;
     private TextView rowSub(View row){ return row==null?null:(TextView)row.findViewWithTag("rowSub"); }
     private volatile boolean guardOn=false; private String guardPkg="", guardComp="";
 
@@ -62,12 +114,16 @@ public class MainActivity extends Activity {
     }
     private int dp(int v){return (int)(v*getResources().getDisplayMetrics().density+0.5f);}
     private GradientDrawable rounded(int color,int radius){
-        GradientDrawable g=new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(radius)); return g;
+        // Material 3 shape scale: large cards 28dp, buttons/inputs/chips
+        // full capsule. Centralised so every page/dialog follows, and
+        // dark mode keeps working through adaptBg().
+        int r=radius>=22?28:(radius>=14?24:radius);
+        GradientDrawable g=new GradientDrawable(); g.setColor(adaptBg(color)); g.setCornerRadius(dp(r)); return g;
     }
     private void setBg(View v,int color){ v.setBackground(rounded(color,16)); }
     private GradientDrawable gradBg(){
         GradientDrawable g=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{0xFF4F7CFF,0xFF8B5CF6});
+            new int[]{0xFF2F7CF6,0xFF5AA2FF});
         g.setCornerRadius(dp(18)); return g;
     }
     private void primary(Button b){ b.setBackground(gradBg()); b.setTextColor(Color.WHITE); }
@@ -86,36 +142,163 @@ public class MainActivity extends Activity {
     }
     private LinearLayout whiteCard(){
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(rounded(CARD,26)); c.setElevation(dp(1));
+        c.setBackground(rounded(CARD,26)); c.setElevation(dp(2));
         c.setPadding(dp(16),dp(16),dp(16),dp(16)); return c;
     }
-    private View featureCard(String glyph,int iconBg,int iconColor,String title,String sub,View.OnClickListener l){
+
+    /** Original module icons, drawn by hand on Canvas: every module gets its
+        own line pictogram on an asymmetric leaf-corner tile (big radius on
+        two opposite corners, small on the other two) with a copper accent.
+        No icon fonts, no borrowed glyphs. */
+    private class ModuleIcon extends View {
+        private final String kind; private int tile, fg;
+        ModuleIcon(String kind,int tile,int fg){ super(MainActivity.this);
+            this.kind=kind; this.tile=adaptBg(tile); this.fg=adaptFg(fg); setClickable(false); setFocusable(false); }
+        void setColors(int tile,int fg){ this.tile=adaptBg(tile); this.fg=adaptFg(fg); invalidate(); }
+        private android.graphics.Paint paint(int color,boolean fill,float w){
+            android.graphics.Paint pt=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            pt.setColor(color); pt.setStyle(fill?android.graphics.Paint.Style.FILL:android.graphics.Paint.Style.STROKE);
+            pt.setStrokeWidth(w); pt.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            pt.setStrokeJoin(android.graphics.Paint.Join.ROUND); return pt; }
+        @Override protected void onDraw(android.graphics.Canvas cv){
+            float w=getWidth(), h=getHeight(), u=Math.min(w,h)/48f;
+            if(tile!=Color.TRANSPARENT){
+                android.graphics.Path tp=new android.graphics.Path();
+                float r1=15*u, r2=5*u;
+                tp.addRoundRect(new android.graphics.RectF(0,0,w,h),
+                    new float[]{r1,r1,r2,r2,r1,r1,r2,r2},android.graphics.Path.Direction.CW);
+                cv.drawPath(tp,paint(tile,true,0));
+            }
+            int accent=(fg==0xFFFF8A2A||fg==0xFFF97316)?0xFF2F7CF6:0xFFFF8A2A;
+            android.graphics.Paint p=paint(fg,false,2.6f), a=paint(accent,false,2.6f),
+                pf=paint(fg,true,0), af=paint(accent,true,0);
+            cv.save(); cv.translate((w-48*u)/2,(h-48*u)/2); cv.scale(u,u);
+            drawKind(cv,kind,p,a,pf,af);
+            cv.restore();
+        }
+        private void ln(android.graphics.Canvas c,android.graphics.Paint p,float x1,float y1,float x2,float y2){c.drawLine(x1,y1,x2,y2,p);}
+        private void rr(android.graphics.Canvas c,android.graphics.Paint p,float x1,float y1,float x2,float y2,float r){
+            c.drawRoundRect(new android.graphics.RectF(x1,y1,x2,y2),r,r,p);}
+        private void ci(android.graphics.Canvas c,android.graphics.Paint p,float x,float y,float r){c.drawCircle(x,y,r,p);}
+        private void arc(android.graphics.Canvas c,android.graphics.Paint p,float x1,float y1,float x2,float y2,float st,float sw){
+            c.drawArc(new android.graphics.RectF(x1,y1,x2,y2),st,sw,false,p);}
+        private void drawKind(android.graphics.Canvas c,String k,android.graphics.Paint p,android.graphics.Paint a,
+                              android.graphics.Paint pf,android.graphics.Paint af){
+            int accent=(fg==0xFFFF8A2A||fg==0xFFF97316)?0xFF2F7CF6:0xFFFF8A2A;
+            if(k.equals("remote")){ rr(c,p,17,7,31,41,6); ci(c,p,24,24,6); ci(c,af,24,24,2);
+                ci(c,af,24,13,1.8f); ln(c,p,21,35,27,35); }
+            else if(k.equals("screenshot")){ ln(c,p,10,18,10,12); ln(c,p,10,12,16,12);
+                ln(c,p,32,12,38,12); ln(c,p,38,12,38,18); ln(c,p,38,30,38,36); ln(c,p,38,36,32,36);
+                ln(c,p,16,36,10,36); ln(c,p,10,36,10,30); ci(c,p,24,24,6); ci(c,af,24,24,2.2f); }
+            else if(k.equals("adb")){ // signal arcs over an on-toggle: switch it on, wirelessly
+                android.graphics.Paint P=paint(fg,false,3.2f), A=paint(accent,false,3f);
+                arc(c,P,15,6,33,24,210,120); arc(c,A,18.5f,9.5f,29.5f,20.5f,210,120);
+                ci(c,af,24,15,2.2f);
+                rr(c,P,9,25,39,40,7.5f); ln(c,p,14.5f,32.5f,23,32.5f); ci(c,af,31.5f,32.5f,4.6f); }
+            else if(k.equals("shell")){ rr(c,p,8,11,40,37,5); ln(c,a,15,19,21,24); ln(c,a,21,24,15,29);
+                ln(c,p,24,30,33,30); }
+            else if(k.equals("apps")){ rr(c,p,11,11,22,22,3); rr(c,a,26,11,37,22,3);
+                rr(c,a,11,26,22,37,3); rr(c,p,26,26,37,37,3); }
+            else if(k.equals("files")){ android.graphics.Path f=new android.graphics.Path();
+                f.moveTo(9,15); f.lineTo(20,15); f.lineTo(24,20); f.lineTo(39,20); f.lineTo(39,37); f.lineTo(9,37); f.close();
+                c.drawPath(f,p); ln(c,a,17,29,31,29); ln(c,a,27,25,31,29); ln(c,a,27,33,31,29); }
+            else if(k.equals("local")){ rr(c,p,9,12,20,36,4); ln(c,p,13,32,16,32);
+                ln(c,a,23,24,30,24); ln(c,a,27,20,30,24); ln(c,a,27,28,30,24);
+                rr(c,p,32,15,41,31,3); ln(c,p,35,35,38,35); }
+            else if(k.equals("log")){ rr(c,p,14,8,34,40,4); ln(c,p,19,17,29,17); ln(c,a,19,24,29,24);
+                ln(c,p,19,31,25,31); ci(c,af,31,35,2); }
+            else if(k.equals("desktop")){ rr(c,p,8,13,40,33,4); ln(c,p,18,39,30,39); ln(c,p,24,33,24,39);
+                android.graphics.Path t=new android.graphics.Path();
+                t.moveTo(21,19); t.lineTo(29,23); t.lineTo(21,27); t.close(); c.drawPath(t,af); }
+            else if(k.equals("guard")){ android.graphics.Path sh=new android.graphics.Path();
+                sh.moveTo(24,8); sh.lineTo(37,13); sh.lineTo(37,24); sh.quadTo(37,35,24,41);
+                sh.quadTo(11,35,11,24); sh.lineTo(11,13); sh.close(); c.drawPath(sh,p);
+                ln(c,a,18,24,22,28); ln(c,a,22,28,30,19); }
+            else if(k.equals("slim")){ rr(c,p,11,12,37,20,3); rr(c,p,11,24,37,32,3);
+                ci(c,af,35,36,6); ln(c,paint(0xFFFFFFFF,false,2.6f),32,36,38,36); }
+            else if(k.equals("restore")){ arc(c,p,12,12,38,38,40,280);
+                ln(c,a,36,9,38,17); ln(c,a,30,13,38,17); rr(c,p,19,20,29,30,2); }
+            else if(k.equals("install")){ ln(c,a,24,9,24,26); ln(c,a,17,20,24,27); ln(c,a,31,20,24,27);
+                ln(c,p,11,33,11,39); ln(c,p,11,39,37,39); ln(c,p,37,39,37,33); }
+            else if(k.equals("channel")){ ci(c,pf,13,24,3); ci(c,af,24,14,3); ci(c,pf,35,24,3); ci(c,af,24,34,3);
+                ln(c,p,15,22,22,16); ln(c,p,26,16,33,22); ln(c,p,33,26,26,32); ln(c,p,22,32,15,26); }
+            else if(k.equals("autostart")){ // app list rows over an on-toggle: which apps may start
+                android.graphics.Paint P=paint(fg,false,3.2f), A=paint(accent,false,3.2f);
+                rr(c,P,9,8,17,16,2.5f); ln(c,P,21,12,36,12);
+                android.graphics.Path play=new android.graphics.Path();
+                play.moveTo(11.2f,10.2f); play.lineTo(15,12); play.lineTo(11.2f,13.8f); play.close();
+                c.drawPath(play,af);
+                rr(c,A,9,20,17,28,2.5f); ln(c,P,21,24,31,24); ci(c,pf,13,24,1.8f);
+                rr(c,P,10,33,38,42,4.5f); ln(c,A,15,37.5f,23,37.5f); ci(c,af,32.5f,37.5f,3.6f); }
+            else if(k.equals("emergency")){ ci(c,p,24,24,14); ci(c,a,24,24,6);
+                ln(c,p,15,15,20,20); ln(c,p,33,15,28,20); ln(c,p,15,33,20,28); ln(c,p,33,33,28,28); }
+            else if(k.equals("reboot")){ // circular arrow around a power symbol: restart
+                android.graphics.Paint P=paint(fg,false,3.4f), A=paint(accent,false,3.4f);
+                arc(c,P,8.5f,8.5f,39.5f,39.5f,40,280);
+                ln(c,P,29.3f,11.6f,35.9f,14); ln(c,P,34.5f,7.5f,35.9f,14);
+                arc(c,A,17,19,31,33,-50,280); ln(c,A,24,15,24,24); }
+            else if(k.equals("password")){ ci(c,p,18,24,8); ln(c,a,24,24,38,24);
+                ln(c,a,33,24,33,30); ln(c,a,38,24,38,31); ci(c,af,18,24,2.2f); }
+            else if(k.equals("port")){ rr(c,p,13,18,35,38,5); ln(c,a,19,18,19,10); ln(c,a,29,18,29,10);
+                ci(c,pf,19,28,2); ci(c,pf,29,28,2); }
+            else if(k.equals("telnet")){ ci(c,pf,13,35,3.4f); ci(c,af,35,13,3.4f);
+                android.graphics.Path cv2=new android.graphics.Path();
+                cv2.moveTo(15,32); cv2.quadTo(15,15,32,15); c.drawPath(cv2,p);
+                arc(c,a,24,24,40,40,180,90); }
+            else if(k.equals("scan")){ ci(c,p,21,21,10); ln(c,a,28,28,38,38); ci(c,af,21,21,2.4f);
+                arc(c,p,14,14,28,28,-140,80); }
+            else if(k.equals("connect")){ arc(c,p,9,15,27,33,90,180); arc(c,a,21,15,39,33,-90,180);
+                ci(c,pf,18,24,2.2f); ci(c,af,30,24,2.2f); }
+            else if(k.equals("update")){ // two chasing arcs with arrowheads: refresh / sync
+                android.graphics.Paint P=paint(fg,false,3.4f), A=paint(accent,false,3.4f);
+                arc(c,P,11,11,37,37,185,150); arc(c,P,11,11,37,37,5,150);
+                ln(c,A,30.3f,17.4f,36.6f,18.7f); ln(c,A,36.6f,18.7f,36.5f,12.2f);
+                ln(c,A,17.7f,30.6f,11.4f,29.3f); ln(c,A,11.4f,29.3f,11.5f,35.8f); }
+            else if(k.equals("autoupdate")){ // circular arrow around a check: auto, done for you
+                android.graphics.Paint P=paint(fg,false,3.4f), A=paint(accent,false,3.8f);
+                arc(c,P,11,11,37,37,45,285);
+                ln(c,P,31,19,37,20.5f); ln(c,P,37,20.5f,38,14.8f);
+                ln(c,A,16.5f,25.5f,21,30); ln(c,A,21,30,28,21); }
+            else if(k.equals("tools")){ ln(c,p,12,16,36,16); ci(c,af,29,16,3.4f);
+                ln(c,p,12,24,36,24); ci(c,pf,18,24,3.4f);
+                ln(c,p,12,32,36,32); ci(c,af,25,32,3.4f); }
+            else if(k.equals("settings")){ ci(c,p,24,24,7); ci(c,af,24,24,2.4f);
+                for(int i=0;i<8;i++){ double an=i*Math.PI/4;
+                    ln(c,p,24+(float)(11*Math.cos(an)),24+(float)(11*Math.sin(an)),
+                           24+(float)(15*Math.cos(an)),24+(float)(15*Math.sin(an))); } }
+            else if(k.equals("device")){ rr(c,p,9,16,39,34,4); ln(c,p,19,40,29,40);
+                arc(c,a,17,7,31,21,200,140); ci(c,af,24,14,2); }
+            else { ci(c,p,24,24,12); ci(c,af,24,24,3); }
+        }
+    }
+    private ModuleIcon moduleIcon(String kind,int tile,int fg){ return new ModuleIcon(kind,tile,fg); }
+    private View featureCard(String kind,int iconBg,int iconColor,String title,String sub,View.OnClickListener l){
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.HORIZONTAL);
         c.setGravity(Gravity.CENTER_VERTICAL);
-        c.setBackground(rounded(CARD,24)); c.setElevation(dp(1));
-        c.setPadding(dp(14),dp(14),dp(10),dp(14)); c.setClickable(true); c.setFocusable(true);
+        c.setBackground(rounded(CARD,24)); c.setElevation(dp(2));
+        c.setPadding(dp(12),dp(14),dp(8),dp(14)); c.setClickable(true); c.setFocusable(true);
         c.setOnClickListener(l);
-        TextView ic=tv(glyph,20,true); ic.setClickable(false); ic.setFocusable(false); ic.setTextColor(iconColor); ic.setGravity(Gravity.CENTER);
-        ic.setBackground(rounded(iconBg,16));
-        c.addView(ic,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        c.addView(moduleIcon(kind,iconBg,iconColor),new LinearLayout.LayoutParams(dp(44),dp(44)));
         LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
-        tx.setPadding(dp(10),0,0,0);
-        TextView t=tv(title,16,true); t.setSingleLine(true); tx.addView(t);
+        tx.setPadding(dp(8),0,0,0);
+        TextView t=tv(title,15,true); t.setSingleLine(true);
+        t.setAutoSizeTextTypeUniformWithConfiguration(11,15,1,android.util.TypedValue.COMPLEX_UNIT_DIP);
+        tx.addView(t,new LinearLayout.LayoutParams(-1,-2));
         TextView st=tv(sub,11,false); st.setTextColor(MUTED); st.setSingleLine(true);
         st.setEllipsize(android.text.TextUtils.TruncateAt.END); tx.addView(st);
         c.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
         return c;
     }
-    private View listRow(String glyph,int iconBg,int iconColor,String title,String sub,View.OnClickListener l){
+    private View listRow(String kind,int iconBg,int iconColor,String title,String sub,View.OnClickListener l){
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.HORIZONTAL);
         c.setGravity(Gravity.CENTER_VERTICAL); c.setPadding(dp(16),dp(13),dp(14),dp(13));
         c.setClickable(true); c.setFocusable(true); c.setOnClickListener(l);
-        TextView ic=tv(glyph,18,true); ic.setClickable(false); ic.setFocusable(false); ic.setTextColor(iconColor); ic.setGravity(Gravity.CENTER);
-        ic.setBackground(rounded(iconBg,15));
-        c.addView(ic,new LinearLayout.LayoutParams(dp(46),dp(46)));
+        c.addView(moduleIcon(kind,iconBg,iconColor),new LinearLayout.LayoutParams(dp(46),dp(46)));
         LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
         tx.setPadding(dp(12),0,0,0);
-        tx.addView(tv(title,16,true));
+        TextView lt=tv(title,16,true); lt.setSingleLine(true);
+        lt.setAutoSizeTextTypeUniformWithConfiguration(12,16,1,android.util.TypedValue.COMPLEX_UNIT_DIP);
+        tx.addView(lt,new LinearLayout.LayoutParams(-1,-2));
         TextView st=tv(sub,12,false); st.setTag("rowSub"); st.setTextColor(MUTED); st.setSingleLine(true);
         st.setEllipsize(android.text.TextUtils.TruncateAt.END); tx.addView(st);
         c.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
@@ -139,8 +322,13 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);
         prefs=getSharedPreferences("nettool",MODE_PRIVATE);
+        themeMode=prefs.getInt("theme_mode",0);
+        darkMode=themeMode==2||(themeMode==0&&systemDark());
+        applyThemeColors();
+        setTheme(darkMode?android.R.style.Theme_Material_NoActionBar
+                          :android.R.style.Theme_Material_Light_NoActionBar);
         getWindow().setStatusBarColor(BG);
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        getWindow().getDecorView().setSystemUiVisibility(darkMode?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
 
         LinearLayout col=new LinearLayout(this); col.setOrientation(LinearLayout.VERTICAL);
         col.setBackgroundColor(BG); col.setPadding(dp(14),dp(4),dp(14),dp(8));
@@ -150,25 +338,25 @@ public class MainActivity extends Activity {
         LinearLayout titleTx=new LinearLayout(this); titleTx.setOrientation(LinearLayout.HORIZONTAL);
         titleTx.setGravity(Gravity.CENTER_VERTICAL);
         titleTx.addView(tv("设备连接",24,true));
-        TextView netTv=tv("NETTOOL",11,true); netTv.setTextColor(BLUE); netTv.setLetterSpacing(0.12f);
+        TextView netTv=tv("盒子管家",11,true); netTv.setTextColor(BLUE); netTv.setLetterSpacing(0.12f);
         netTv.setPadding(dp(8),dp(6),0,0); titleTx.addView(netTv);
         titleRow.addView(titleTx,new LinearLayout.LayoutParams(0,-2,1));
         TextView verTv=tv("v"+appVersion(),13,true); verTv.setSingleLine(true); verTv.setTextColor(BLUE);
-        verTv.setBackground(rounded(0xFFE8EEFF,16)); verTv.setPadding(dp(12),dp(4),dp(12),dp(4));
+        verTv.setBackground(rounded(darkMode?0xFF24344D:0xFFE3EEFF,16)); verTv.setPadding(dp(12),dp(4),dp(12),dp(4));
         verTv.setMinHeight(dp(32)); verTv.setGravity(Gravity.CENTER);
         verTv.setContentDescription("版本号，点此检查更新");
         if(Build.VERSION.SDK_INT>=26) verTv.setTooltipText("点此检查更新");
         verTv.setOnClickListener(new View.OnClickListener(){public void onClick(View v){updateDialog();}});
         titleRow.addView(verTv,new LinearLayout.LayoutParams(-2,-2));
         col.addView(titleRow);
-        TextView hint=tv("Telnet 登录开 adbd，再切 ADB 连同一 IP",11,false);
+        TextView hint=tv("唤醒通道（原 Telnet）登录后点「开调试」，自动连调试通道（原 ADB）并保持常连",11,false);
         hint.setTextColor(MUTED); hint.setSingleLine(true); hint.setPadding(dp(2),0,0,dp(2)); col.addView(hint);
 
         // segmented mode switch
         LinearLayout tabs=new LinearLayout(this); tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setBackground(rounded(GREY,18)); tabs.setPadding(dp(3),dp(3),dp(3),dp(3));
-        telnetTab=btn("Telnet",new View.OnClickListener(){public void onClick(View v){setMode(false);}});
-        adbTab=btn("ADB",new View.OnClickListener(){public void onClick(View v){setMode(true);}});
+        telnetTab=btn("唤醒通道",new View.OnClickListener(){public void onClick(View v){setMode(false);}});
+        adbTab=btn("调试通道",new View.OnClickListener(){public void onClick(View v){setMode(true);}});
         tabs.addView(telnetTab,new LinearLayout.LayoutParams(0,dp(32),1));
         tabs.addView(adbTab,new LinearLayout.LayoutParams(0,dp(32),1));
         col.addView(tabs,margins(new LinearLayout.LayoutParams(-1,-2),2,4));
@@ -184,13 +372,24 @@ public class MainActivity extends Activity {
         ipLp.setMargins(0,0,dp(8),0); addr.addView(ipEt,ipLp);
         addr.addView(portEt,new LinearLayout.LayoutParams(0,dp(38),1));
         card.addView(addr);
+        noteTv=tv("",12,true); noteTv.setSingleLine(true);
+        noteTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        noteTv.setTextColor(BLUE); noteTv.setPadding(dp(2),dp(4),dp(2),0);
+        noteTv.setVisibility(View.GONE);
+        card.addView(noteTv);
+        ipEt.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int a,int b,int c){}
+            public void onTextChanged(CharSequence s,int a,int b,int c){ refreshNote(); }
+            public void afterTextChanged(Editable s){}
+        });
+        refreshNote();
 
         LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
         connectBtn=btn("连接",new View.OnClickListener(){public void onClick(View v){toggleConnect();}});
         Button hist=btn("历史",new View.OnClickListener(){public void onClick(View v){historyDialog();}});
         Button probe=btn("探测",new View.OnClickListener(){public void onClick(View v){probeDialog();}});
-        Button toAdb=btn("切ADB",new View.OnClickListener(){public void onClick(View v){
-            setMode(true); if(adb==null||!adb.connected) toggleConnect();
+        Button toAdb=btn("切调试",new View.OnClickListener(){public void onClick(View v){
+            setMode(true); if(!adbWanted&&(adb==null||!adb.connected)) toggleConnect();
         }});
         addWeightedH(row,connectBtn,36); addWeightedH(row,hist,36); addWeightedH(row,probe,36); addWeightedH(row,toAdb,36);
         card.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),4,0));
@@ -225,10 +424,10 @@ public class MainActivity extends Activity {
                     if(w==0)deleteSelectedScript(); else if(w==1)exportSelectedScript(); else shareSelectedScript();}}).show();}}),36);
         col.addView(srow,margins(new LinearLayout.LayoutParams(-1,-2),4,0));
         buildScriptButtons();
-        handler.postDelayed(adbKeepalive,15000);
+        handler.postDelayed(adbKeepalive,2000);
 
         scroll=new ScrollView(this);
-        outputTv=new TextView(this); outputTv.setTextColor(0xFFE8F2F8); outputTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,13);
+        outputTv=new TextView(this); outputTv.setTextColor(0xFFE8EAED); outputTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,13);
         outputTv.setPadding(dp(12),dp(10),dp(12),dp(10));
         outputTv.setTypeface(android.graphics.Typeface.MONOSPACE);
         outputTv.setTextIsSelectable(true);
@@ -251,7 +450,7 @@ public class MainActivity extends Activity {
         LinearLayout row2=new LinearLayout(this); row2.setOrientation(LinearLayout.HORIZONTAL);
         addWeightedH(row2,btn("系统日志",new View.OnClickListener(){public void onClick(View v){systemLogDialog();}}),36);
         addWeightedH(row2,btn("装APK",new View.OnClickListener(){public void onClick(View v){installApkMenu();}}),36);
-        addWeightedH(row2,btn("ADB密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}),36);
+        addWeightedH(row2,btn("调试密码",new View.OnClickListener(){public void onClick(View v){zteCalcDialog();}}),36);
         addWeightedH(row2,btn("清屏",new View.OnClickListener(){public void onClick(View v){outputTv.setText("");}}),36);
         col.addView(row2,margins(new LinearLayout.LayoutParams(-1,dp(36)),4,0));
         // 截图/扫局域网/设备摘要/桌面安装在工具页已有，连接页不再重复放，空间留给终端
@@ -263,16 +462,24 @@ public class MainActivity extends Activity {
         // bottom navigation (white floating bar, overlay, does not squeeze terminal)
         LinearLayout nav=new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setPadding(dp(8),dp(8),dp(8),dp(8));
-        GradientDrawable glass=new GradientDrawable(); glass.setColor(0xF2FFFFFF);
+        GradientDrawable glass=new GradientDrawable(); glass.setColor(darkMode?0xF21E1E26:0xF2FFFFFF);
         glass.setCornerRadius(dp(28));
         nav.setBackground(glass); nav.setElevation(dp(10));
         // 连接放第一位（启动默认页），工具靠后：连接 / 应用 / 工具 / 设置
-        String[] navNames={"⇄ 连接","▤ 应用","✦ 工具","⚙ 设置"};
+        String[] navNames={"连接","应用","工具","设置"};
+        String[] navKinds={"connect","apps","tools","settings"};
         int[] navOrder={1,2,0,3};
         for(int i=0;i<4;i++){ final int idx=navOrder[i];
-            Button nb=btn(navNames[i],new View.OnClickListener(){public void onClick(View v){showPage(idx);}});
-            navBtns[idx]=nb;
-            LinearLayout.LayoutParams nlp=new LinearLayout.LayoutParams(0,dp(48),1);
+            LinearLayout nb=new LinearLayout(this); nb.setOrientation(LinearLayout.VERTICAL);
+            nb.setGravity(Gravity.CENTER); nb.setClickable(true); nb.setFocusable(true);
+            nb.setContentDescription(navNames[i]);
+            nb.setOnClickListener(new View.OnClickListener(){public void onClick(View v){showPage(idx);}});
+            ModuleIcon ni=moduleIcon(navKinds[i],Color.TRANSPARENT,MUTED);
+            nb.addView(ni,new LinearLayout.LayoutParams(dp(26),dp(26)));
+            TextView nl=tv(navNames[i],11,true); nl.setGravity(Gravity.CENTER); nl.setTextColor(MUTED);
+            nb.addView(nl);
+            navBtns[idx]=nb; navIcons[idx]=ni; navLabels[idx]=nl;
+            LinearLayout.LayoutParams nlp=new LinearLayout.LayoutParams(0,dp(52),1);
             if(i>0)nlp.setMargins(dp(4),0,0,0);
             nav.addView(nb,nlp);
         }
@@ -284,27 +491,87 @@ public class MainActivity extends Activity {
         setMode(false);
         if(prefs.getBoolean("auto_update",true))
             handler.postDelayed(new Runnable(){public void run(){checkUpdate(false);}},2000);
-        append("NetTool "+appVersion()+"。不知道盒子 Telnet 是哪个端口先点「探测」扫常见端口（23/3000/2323/5555…），以收到回显为准，点结果自动填端口。连接收到回显才算连上，无响应会报错。登录后点「开ADB」，再切 ADB（默认5555）。ADB 连上后点「装APK」可选文件、填手机本地路径或盒子路径自动安装。\n");
+        append("盒子管家 "+appVersion()+"。不知道盒子唤醒通道是哪个端口先点「探测」扫常见端口（23/3000/2323/5555…），以收到回显为准，点结果自动填端口。连接收到回显才算连上，无响应会报错。唤醒通道登录后点「开调试」会自动连调试通道并保持常连（断了自动重连，调试服务重启也能恢复），点「断开」才停。调试通道连上后点「装APK」可选文件、填手机本地路径或盒子路径自动安装。\n");
     }
 
+    @Override public void onConfigurationChanged(android.content.res.Configuration cfg){
+        super.onConfigurationChanged(cfg);
+        if(themeMode==0){
+            boolean nd=systemDark();
+            if(nd!=darkMode) recreate();
+        }
+    }
+    private static String macHex(String s){
+        if(s==null) return "";
+        StringBuilder b=new StringBuilder();
+        for(int i=0;i<s.length();i++){
+            char c=Character.toUpperCase(s.charAt(i));
+            if((c>='0'&&c<='9')||(c>='A'&&c<='F')) b.append(c);
+        }
+        return b.toString();
+    }
+    private static String formatMacInput(String raw){
+        StringBuilder b=new StringBuilder();
+        for(int i=0;i<raw.length();i++){
+            if(i>0&&i%2==0) b.append(':');
+            b.append(raw.charAt(i));
+        }
+        // 输满一组（且还没输完）就先把冒号带出来，接着输下一组
+        if(raw.length()>0&&raw.length()<12&&raw.length()%2==0) b.append(':');
+        return b.toString();
+    }
     private void zteCalcDialog(){
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(16),dp(8),dp(16),dp(8));
-        final EditText macEt=edit(prefs.getString("zte_mac",""),"MAC 地址，如 AA:BB:CC:DD:EE:FF");
+        final EditText macEt=edit(formatMacInput(macHex(prefs.getString("zte_mac",""))),"MAC 地址，如 AA:BB:CC:DD:EE:FF");
+        macEt.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        macEt.setSelection(macEt.getText().length());
+        // 每输满两位自动加冒号；退格删到冒号时连同前一位一起删，不会卡在冒号上
+        macEt.addTextChangedListener(new TextWatcher(){
+            private boolean formatting=false;
+            private int deleteHexIndex=-1;
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){
+                deleteHexIndex=-1;
+                if(formatting||count!=1||after!=0||start>=s.length()||s.charAt(start)!=':') return;
+                int hexBefore=macHex(s.subSequence(0,start).toString()).length();
+                // 光标在冒号后=退格，删冒号前一位；光标在冒号前=Delete，删冒号后一位
+                deleteHexIndex=(macEt.getSelectionStart()==start+1)?hexBefore-1:hexBefore;
+            }
+            public void onTextChanged(CharSequence s,int start,int before,int count){}
+            public void afterTextChanged(Editable e){
+                if(formatting) return;
+                int cursor=Math.max(0,Math.min(macEt.getSelectionStart(),e.length()));
+                int hexCursor=macHex(e.subSequence(0,cursor).toString()).length();
+                String raw=macHex(e.toString());
+                if(deleteHexIndex>=0&&deleteHexIndex<raw.length()){
+                    raw=raw.substring(0,deleteHexIndex)+raw.substring(deleteHexIndex+1);
+                    if(deleteHexIndex<hexCursor) hexCursor--;
+                }
+                deleteHexIndex=-1;
+                if(raw.length()>12) raw=raw.substring(0,12);
+                if(hexCursor>raw.length()) hexCursor=raw.length();
+                String formatted=formatMacInput(raw);
+                formatting=true;
+                e.replace(0,e.length(),formatted);
+                int pos=Math.min(formatted.length(),hexCursor+hexCursor/2);
+                macEt.setSelection(pos);
+                formatting=false;
+            }
+        });
         final EditText randEt=edit("","随机码（带C自动选20180207档）");
         final TextView result=tv("",20,true);
         box.addView(macEt); box.addView(randEt); box.addView(result);
-        new AlertDialog.Builder(this).setTitle("中兴 ADB 动态密码").setView(box)
+        new AlertDialog.Builder(this).setTitle("中兴调试动态密码").setView(box)
             .setPositiveButton("计算",null)
             .setNegativeButton("关闭",null).show()
             .getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener(){
                 public void onClick(View v){
                     try{
-                        String mac=macEt.getText().toString(), rand=randEt.getText().toString().trim();
+                        String mac=macEt.getText().toString().replace(":",""), rand=randEt.getText().toString().trim();
                         if(mac.trim().length()==0||rand.length()==0){result.setText("MAC 和随机码都要填");return;}
                         prefs.edit().putString("zte_mac",ZteAdbCalc.normalizeMac(mac)).apply();
                         int pwd=ZteAdbCalc.calc(mac,rand);
-                        result.setText("动态密码："+pwd+"\n（"+ZteAdbCalc.tier(rand)+" 档，填到盒子选授权时间后打开ADB）");
-                        append("[中兴ADB密码] 已计算，填到盒子动态密码框\n");
+                        result.setText("动态密码："+pwd+"\n（"+ZteAdbCalc.tier(rand)+" 档，填到盒子选授权时间后打开调试）");
+                        append("[中兴调试密码] 已计算，填到盒子动态密码框\n");
                     }catch(Exception e){result.setText("计算失败："+e.getMessage());}
                 }});
     }
@@ -323,8 +590,8 @@ public class MainActivity extends Activity {
     private EditText edit(String val,String hint){
         EditText e=new EditText(this); e.setText(val); e.setHint(hint); e.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,15);
         e.setTextColor(TEXT); e.setHintTextColor(MUTED); e.setSingleLine(true);
-        e.setBackground(rounded(GREY,16));
-        e.setPadding(dp(12),dp(8),dp(12),dp(8)); return e;
+        e.setBackground(rounded(GREY,24));
+        e.setPadding(dp(16),dp(10),dp(16),dp(10)); return e;
     }
     private Button btn(String s,View.OnClickListener l){
         Button b=new Button(this); b.setText(s);
@@ -333,8 +600,8 @@ public class MainActivity extends Activity {
         b.setPadding(dp(4),0,dp(4),0); b.setMinWidth(0); b.setMinimumWidth(0);
         b.setOnClickListener(l);
         StateListDrawable st=new StateListDrawable();
-        st.addState(new int[]{android.R.attr.state_pressed},rounded(0xFFDCE6FF,16));
-        st.addState(new int[]{},rounded(GREY,16));
+        st.addState(new int[]{android.R.attr.state_pressed},rounded(0xFFDCE8FA,24));
+        st.addState(new int[]{},rounded(0xFFE3EEFF,24));
         b.setBackground(st);
         return b;
     }
@@ -352,11 +619,11 @@ public class MainActivity extends Activity {
     private void buildQuickButtons(){
         quickRow.removeAllViews();
         String[][] defs = adbMode ? new String[][]{
-            {"id","id"},{"型号","getprop ro.product.model"},{"重启adbd","stop adbd; start adbd"}
+            {"id","id"},{"型号","getprop ro.product.model"},{"重启调试","stop adbd; start adbd"}
         } : new String[][]{
-            {"开ADB","setprop service.adb.tcp.port 5555; stop adbd; start adbd"},
+            {"开调试","setprop service.adb.tcp.port 5555; stop adbd; start adbd"},
             {"查IP","ifconfig"},
-            {"开adbd2","/system/bin/adbd &"}
+            {"开调试2","/system/bin/adbd &"}
         };
         for(int i=0;i<defs.length;i++){
             final int idx=i; final String key=(adbMode?"q_adb_":"q_tel_")+i;
@@ -370,7 +637,7 @@ public class MainActivity extends Activity {
         }
     }
     private void editQuick(final String key,String label,String cur){
-        final EditText e=new EditText(this); e.setText(cur);
+        final EditText e=edit(cur,"");
         new AlertDialog.Builder(this).setTitle("编辑快捷命令："+label).setView(e)
             .setPositiveButton("保存",new DialogInterface.OnClickListener(){
                 public void onClick(DialogInterface d,int w){
@@ -382,7 +649,8 @@ public class MainActivity extends Activity {
         return adbMode ? (adb!=null&&adb.connected) : (telnet!=null&&telnet.isConnected());
     }
     private void updateConnectLabel(){
-        connectBtn.setText(connecting?"取消":isConnected()?"断开":"连接");
+        boolean on=isConnected()||(adbMode&&adbWanted);
+        connectBtn.setText(connecting?"取消":on?"断开":"连接");
         if(isConnected()){setBg(connectBtn,GREEN);connectBtn.setTextColor(Color.WHITE);}
         else primary(connectBtn);
     }
@@ -402,22 +670,125 @@ public class MainActivity extends Activity {
             statusTv.setTextColor(fail?RED:isConnected()?GREEN:MUTED);
             updateConnectLabel();}});
     }
-    /** ADB keepalive: ping every 15s while connected & idle. ping() itself
-        retries once through a reconnect, so a single abort/Broken pipe
-        no longer flips the UI to disconnected. */
+    /** ADB 常连守护 (tick 2s): idle ping every ~10s; on drop, reconnect
+        with backoff (2/4/8/15/30s) indefinitely until user disconnects;
+        after 3 failed reconnects, if Telnet to the same box is still up,
+        re-issue 开ADB over Telnet (throttled 90s) in case adbd died.
+        Wake/wifi locks held while wanted so screen-off/doze does not
+        kill the socket. */
     private final Runnable adbKeepalive=new Runnable(){public void run(){
+        try{ adbSupervisorTick(); }catch(Exception ignored){}
+        handler.postDelayed(this,2000);
+    }};
+    private void adbSupervisorTick(){
         final AdbClient a=adb;
-        if(a!=null&&a.connected&&!a.isBusy()&&!keepaliveBusy){
+        if(!adbWanted||a==null||keepaliveBusy||connecting) return;
+        long now=System.currentTimeMillis();
+        if(a.connected){
+            if(a.isBusy()||now-a.lastActivityMs()<10000) return;
             keepaliveBusy=true;
             new Thread(new Runnable(){public void run(){
                 try{
-                    if(!a.ping()&&adb==a&&!a.connected)
-                        setStatus("ADB 已断开（保活无响应），点连接重连");
+                    if(!a.ping()&&adbWanted&&adb==a&&!a.connected){
+                        adbReconnectFails=0; adbNextRetryMs=0;
+                        setStatus("调试通道 断开，自动重连中…（点断开可停）");
+                    }
                 }finally{ keepaliveBusy=false; }
             }}).start();
+            return;
         }
-        handler.postDelayed(this,15000);
-    }};
+        if(a.isBusy()||now<adbNextRetryMs) return;
+        keepaliveBusy=true;
+        new Thread(new Runnable(){public void run(){
+            try{
+                if(a.reconnectIfIdle()&&a.connected){
+                    adbReconnectFails=0;
+                    if(adbWanted&&adb==a)
+                        setStatus("调试通道 已连接 "+a.host()+":"+a.port()+"（常连中）");
+                }else if(adbWanted&&adb==a&&!a.connected&&!a.isBusy()){
+                    adbReconnectFailed(a,null);
+                }
+            }catch(Exception e){
+                if(adbWanted&&adb==a) adbReconnectFailed(a,e);
+            }finally{ keepaliveBusy=false; }
+        }}).start();
+    }
+    private void adbReconnectFailed(AdbClient a,Exception e){
+        adbReconnectFails++;
+        long[] backoff={2000,4000,8000,15000,30000};
+        long wait=backoff[Math.min(adbReconnectFails-1,backoff.length-1)];
+        adbNextRetryMs=System.currentTimeMillis()+wait;
+        setStatus("调试通道 自动重连中… 第"+adbReconnectFails+"次失败，"+(wait/1000)+"秒后重试（点断开可停）");
+        if(adbReconnectFails>=3) telnetKickAdb();
+    }
+    /** Last resort: adbd itself is down but Telnet to the same box is
+        still logged in — restart adbd over Telnet, then supervisor
+        reconnects. Throttled so it cannot loop-restart adbd. */
+    private void telnetKickAdb(){
+        long now=System.currentTimeMillis();
+        if(now-lastTelnetKickMs<90000) return;
+        if(telnet==null||!telnet.isConnected()||telnetIp==null
+                ||adbWantIp==null||!telnetIp.equals(adbWantIp)) return;
+        lastTelnetKickMs=now;
+        try{
+            append("[常连] 调试通道 多次重连失败，经 唤醒通道 重启 调试服务…\n");
+            telnet.send("setprop service.adb.tcp.port "+adbWantPort
+                +"; stop adbd; start adbd\r\n");
+            adbNextRetryMs=now+4000;
+        }catch(Exception ignored){}
+    }
+    private AdbClient newAdbClient() throws Exception{
+        AdbClient a=new AdbClient(loadOrCreateKey(),new AdbClient.Listener(){
+            public void onLog(String s){append("[调试通道] "+s+"\n");}});
+        final AdbClient fa=a;
+        a.setStateListener(new AdbClient.StateListener(){
+            public void onState(boolean c,String why){
+                if(adb!=fa) return;
+                if(c) setStatus("调试通道 已连接 "+fa.host()+":"+fa.port()+"（常连中）");
+                else if(adbWanted){
+                    adbReconnectFails=0; adbNextRetryMs=0;
+                    setStatus("调试通道 断开："+why+"，自动重连中…（点断开可停）");
+                }else setStatus("调试通道 已断开："+why);
+            }});
+        return a;
+    }
+    private void setAdbWanted(String ip,int port){
+        adbWanted=true; adbWantIp=ip; adbWantPort=port;
+        adbReconnectFails=0; adbNextRetryMs=0;
+        acquireAdbLocks();
+    }
+    private void stopAdbWanted(){
+        adbWanted=false; adbWantIp=null;
+        releaseAdbLocks();
+        if(adb!=null) adb.close();
+    }
+    private void acquireAdbLocks(){
+        try{
+            if(adbWakeLock==null){
+                PowerManager pm=(PowerManager)getSystemService(POWER_SERVICE);
+                adbWakeLock=pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"nettool:adb");
+                adbWakeLock.setReferenceCounted(false);
+            }
+            if(!adbWakeLock.isHeld()) adbWakeLock.acquire();
+        }catch(Exception ignored){}
+        try{
+            if(adbWifiLock==null){
+                WifiManager wm=(WifiManager)getApplicationContext()
+                    .getSystemService(WIFI_SERVICE);
+                int mode=Build.VERSION.SDK_INT>=29
+                    ?4:WifiManager.WIFI_MODE_FULL; // 4=WIFI_MODE_FULL_LOW_LATENCY (API29+, jar is 28)
+                adbWifiLock=wm.createWifiLock(mode,"nettool:adb");
+                adbWifiLock.setReferenceCounted(false);
+            }
+            if(!adbWifiLock.isHeld()) adbWifiLock.acquire();
+        }catch(Exception ignored){}
+    }
+    private void releaseAdbLocks(){
+        try{if(adbWakeLock!=null&&adbWakeLock.isHeld())adbWakeLock.release();}
+        catch(Exception ignored){}
+        try{if(adbWifiLock!=null&&adbWifiLock.isHeld())adbWifiLock.release();}
+        catch(Exception ignored){}
+    }
     private void saveHistory(String ip){
         String h=prefs.getString("history","");
         List<String> list=new ArrayList<String>();
@@ -439,6 +810,12 @@ public class MainActivity extends Activity {
             if(t>0&&line.substring(0,t).equals(ip)) return line.substring(t+1);
         }
         return "";
+    }
+    private void refreshNote(){
+        if(noteTv==null||ipEt==null) return;
+        String note=historyNote(ipEt.getText().toString().trim());
+        if(note.length()>0){ noteTv.setText("备注："+note); noteTv.setVisibility(View.VISIBLE); }
+        else { noteTv.setText(""); noteTv.setVisibility(View.GONE); }
     }
     private void setHistoryNote(String ip,String note){
         String clean=note.replace("\t"," ").replace("\n"," ").trim();
@@ -475,13 +852,13 @@ public class MainActivity extends Activity {
         .setPositiveButton("保存",new DialogInterface.OnClickListener(){
             public void onClick(DialogInterface d,int w){
                 if(!historyList().contains(ip)) saveHistory(ip);
-                setHistoryNote(ip,e.getText().toString());
+                setHistoryNote(ip,e.getText().toString()); refreshNote();
                 toast("备注已保存");
                 if(after!=null)after.run();
             }})
         .setNeutralButton("清除备注",new DialogInterface.OnClickListener(){
             public void onClick(DialogInterface d,int w){
-                setHistoryNote(ip,""); if(after!=null)after.run();
+                setHistoryNote(ip,""); refreshNote(); if(after!=null)after.run();
             }})
         .setNegativeButton("取消",null).show();
     }
@@ -551,56 +928,70 @@ public class MainActivity extends Activity {
         dlg[0].show();
     }
     private void toggleConnect(){
-        if(connecting){ // cancel in-flight attempt
+        if(connecting){ // cancel in-flight attempt, only that mode's client
             connectGen++; connecting=false;
-            if(telnet!=null)telnet.close(); if(adb!=null)adb.close();
-            setStatus("已取消连接"); return;
+            if(connectingMode) stopAdbWanted();
+            else if(telnet!=null){ telnet.close(); telnetIp=null; }
+            setStatus("已取消连接"+(adbWanted?"（调试通道 常连不受影响）":""));
+            handler.post(new Runnable(){public void run(){updateConnectLabel();}});
+            return;
         }
-        if(isConnected()){
-            if(adbMode){if(adb!=null)adb.close();}else{if(telnet!=null)telnet.close();}
-            setStatus("已断开"); return;
+        if(adbMode&&(isConnected()||adbWanted)){
+            stopAdbWanted();
+            setStatus("调试通道 已断开（常连已停）");
+            handler.post(new Runnable(){public void run(){updateConnectLabel();}});
+            return;
+        }
+        if(!adbMode&&isConnected()){
+            if(telnet!=null)telnet.close(); telnetIp=null;
+            setStatus("唤醒通道 已断开"+(adbWanted?"（调试通道 常连不受影响）":""));
+            handler.post(new Runnable(){public void run(){updateConnectLabel();}});
+            return;
         }
         final String ip=ipEt.getText().toString().trim();
         int p; try{p=Integer.parseInt(portEt.getText().toString().trim());}catch(Exception e){p=adbMode?5555:23;}
         final int port=p;
         final boolean mode=adbMode;
         final int gen=++connectGen;
-        connecting=true;
+        connecting=true; connectingMode=mode;
         saveHistory(ip);
+        if(mode) setAdbWanted(ip,port);
         setStatus("连接中 "+ip+":"+port+" …");
         new Thread(new Runnable(){public void run(){
             try{
                 if(mode){
-                    adb=new AdbClient(loadOrCreateKey(),new AdbClient.Listener(){
-                        public void onLog(String s){append("[ADB] "+s+"\n");}});
-                    final AdbClient a=adb;
-                    adb.setStateListener(new AdbClient.StateListener(){
-                        public void onState(boolean c,String why){
-                            if(adb!=a) return;
-                            if(c) setStatus("ADB 已连接 "+a.host()+":"+a.port());
-                            else setStatus("ADB 已断开："+why+"（再发命令会自动重连）");
-                        }});
-                    adb.connect(ip,port);
-                    if(gen==connectGen) setStatus("ADB 已连接 "+ip+":"+port);
+                    if(adb!=null) adb.close();
+                    adb=newAdbClient();
+                    // keep target on failure: supervisor keeps retrying
+                    // (adbd may still be starting after Telnet 开ADB)
+                    adb.connect(ip,port,60000,false);
+                    if(gen==connectGen) setStatus("调试通道 已连接 "+ip+":"+port+"（常连中）");
                 }else{
-                    telnet=new TelnetClient(new TelnetClient.Listener(){
+                    if(telnet!=null) telnet.close();
+                    final TelnetClient t=new TelnetClient(new TelnetClient.Listener(){
                         public void onData(String s){append(s);}
                         public void onClosed(String why){
-                            if(gen==connectGen) setStatus("Telnet "+why);}});
+                            if(telnetIp!=null&&telnetIp.equals(ip)) telnetIp=null;
+                            if(gen==connectGen) setStatus("唤醒通道 "+why
+                                +(adbWanted?"（调试通道 常连不受影响）":""));}});
+                    telnet=t;
                     telnet.setStateListener(new TelnetClient.StateListener(){
                         public void onState(String st){
                             if(gen==connectGen)
                                 setStatus(st+" "+ip+":"+port+" …");}});
                     telnet.connect(ip,port); // returns only after peer data verified
+                    telnetIp=ip;
                     if(gen==connectGen){
-                        setStatus("Telnet 已连接 "+ip+":"+port+"（登录后点「开ADB」）");
-                        append("\n[Telnet 已连接 "+ip+":"+port+"]\n");
+                        setStatus("唤醒通道 已连接 "+ip+":"+port+"（登录后点「开调试」自动连 调试通道）");
+                        append("\n[唤醒通道 已连接 "+ip+":"+port+"]\n");
                     }
                 }
             }catch(Exception e){
                 if(gen==connectGen){
                     append("[连接失败] "+e.getMessage()+"\n");
-                    setStatus("连接失败: "+e.getMessage());
+                    if(mode&&adbWanted)
+                        setStatus("调试通道 连接失败，自动重连中…（点断开可停）");
+                    else setStatus("连接失败: "+e.getMessage());
                 }
             }
             if(gen==connectGen) connecting=false;
@@ -613,7 +1004,7 @@ public class MainActivity extends Activity {
         if(ip.length()==0||ip.endsWith(".")){append("[探测] 先填完整盒子 IP\n");return;}
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(12),dp(8),dp(12),dp(8));
-        TextView tip=tv("扫 "+ip+" 常见端口，以收到回显为准（代理假通不算）。5555 做 ADB 握手：已开可连/需授权/非ADB/未开。点结果填入端口。",12,false);
+        TextView tip=tv("扫 "+ip+" 常见端口，以收到回显为准（代理假通不算）。5555 做 调试通道 握手：已开可连/需授权/非调试通道/未开。点结果填入端口。",12,false);
         tip.setTextColor(MUTED); box.addView(tip);
         final EditText portsEt=new EditText(this);
         portsEt.setText(prefs.getString("probe_ports",PortProbe.DEFAULT_PORTS));
@@ -671,7 +1062,7 @@ public class MainActivity extends Activity {
                             if(r.kind==PortProbe.Kind.ADB)adbOk++;
                             if(r.kind==PortProbe.Kind.ADB_AUTH)adbAuth++;
                         }
-                        prog.setText("完成：Telnet "+tel+" 个，ADB可连 "+adbOk+" 个，ADB需授权 "+adbAuth+" 个。点一行填入。");
+                        prog.setText("完成：唤醒通道 "+tel+" 个，调试通道可连 "+adbOk+" 个，调试通道需授权 "+adbAuth+" 个。点一行填入。");
                         for(PortProbe.Result r:all) append("[探测] "+r.line()+"\n");
                     }});
                 }}).start();
@@ -680,21 +1071,50 @@ public class MainActivity extends Activity {
     private void sendCmd(final String cmd){
         if(cmd==null||cmd.trim().length()==0) return;
         append("\n$ "+cmd+"\n");
+        final boolean restartsAdbd=cmd.contains("start adbd")||cmd.contains("adbd &");
         new Thread(new Runnable(){public void run(){
             try{
                 if(adbMode){
-                    if(adb==null){append("[ADB 未连接] 先点连接\n");return;}
+                    if(adb==null){append("[调试通道 未连接] 先点连接\n");return;}
                     append(adb.exec(cmd)); // dead link: auto-reconnect once + resend inside
                 }else{
-                    if(telnet==null||!telnet.isConnected()){append("[Telnet 未连接]\n");return;}
+                    if(telnet==null||!telnet.isConnected()){append("[唤醒通道 未连接]\n");return;}
                     telnet.send(cmd+"\r\n");
+                    if(restartsAdbd) onAdbdStartedViaTelnet(cmd);
                 }
             }catch(Exception e){
                 append("[发送失败] "+e+"\n");
                 if(adbMode&&adb!=null&&!adb.connected)
-                    setStatus("ADB 已断开：发送失败 "+e.getMessage());
+                    setStatus("调试通道 已断开：发送失败 "+e.getMessage());
             }
         }}).start();
+    }
+    /** 开ADB/重启adbd sent over Telnet: adbd restart kills any existing
+        ADB socket, so drop it proactively and let the supervisor
+        reconnect to the new adbd. If ADB was never connected, start
+        wanting it now (same IP, port from setprop or default) so the
+        Telnet→ADB flow needs no extra tap. */
+    private void onAdbdStartedViaTelnet(String cmd) throws Exception{
+        int port=5555;
+        java.util.regex.Matcher m=java.util.regex.Pattern
+            .compile("service\\.adb\\.tcp\\.port\\s+(\\d+)").matcher(cmd);
+        if(m.find()){ try{port=Integer.parseInt(m.group(1));}catch(Exception ignored){} }
+        else{ try{port=Integer.parseInt(prefs.getString("def_adb_port","5555"));}
+            catch(Exception ignored){} }
+        final String ip=telnetIp!=null?telnetIp:ipEt.getText().toString().trim();
+        if(ip.length()==0) return;
+        if(adb==null) adb=newAdbClient();
+        boolean wasWanted=adbWanted;
+        setAdbWanted(ip,port);
+        adbNextRetryMs=System.currentTimeMillis()+2500; // let adbd come up
+        if(adb.connected) adb.forceDead("调试服务重启");
+        append("[常连] "+(wasWanted?"调试服务重启，调试通道 将自动重连":"已自动连 调试通道 并保持常连")
+            +" "+ip+":"+port+"\n");
+        final int fport=port;
+        handler.post(new Runnable(){public void run(){
+            if(!adbMode) setMode(true); else updateConnectLabel();
+            setStatus("调试通道 自动连接中 "+ip+":"+fport+"…（常连，点断开可停）");
+        }});
     }
     // ---- scripts ----
     private void loadScripts(){
@@ -770,10 +1190,10 @@ public class MainActivity extends Activity {
         final boolean useAdb=adbMode?(adb!=null&&adb.connected):!(telnet!=null&&telnet.isConnected())&&(adb!=null&&adb.connected);
         final boolean useTelnet=!useAdb&&(telnet!=null&&telnet.isConnected());
         if(!useAdb&&!useTelnet){
-            append("[未连接] 先连 Telnet 或 ADB 再执行脚本「"+sc.name+"」\n");
+            append("[未连接] 先连 唤醒通道 或 调试通道 再执行脚本「"+sc.name+"」\n");
             setStatus("未连接，先连接再执行脚本"); return;
         }
-        append("\n[执行脚本："+sc.name+" via "+(useAdb?"ADB":"Telnet")+"]\n");
+        append("\n[执行脚本："+sc.name+" via "+(useAdb?"调试通道":"唤醒通道")+"]\n");
         new Thread(new Runnable(){public void run(){
             try{
                 if(useAdb){
@@ -855,9 +1275,9 @@ public class MainActivity extends Activity {
         boolean adbOk=adb!=null&&(adb.connected||adb.host()!=null);
         boolean telOk=telnet!=null&&telnet.isConnected();
         if(!adbOk&&!telOk){
-            append("[提示] 先连盒子 ADB（默认5555）或 Telnet，再装 APK\n");
+            append("[提示] 先连盒子 调试通道（默认5555）或 唤醒通道，再装 APK\n");
             new AlertDialog.Builder(this).setTitle("还没有连接电视")
-                .setMessage("装 APK 要先连上盒子 ADB（默认 5555）或 Telnet。")
+                .setMessage("装 APK 要先连上盒子 调试通道（默认 5555）或 唤醒通道。")
                 .setPositiveButton("去连接",new DialogInterface.OnClickListener(){
                     public void onClick(DialogInterface d,int w){showPage(1);}})
                 .setNegativeButton("取消",null).show();
@@ -938,10 +1358,10 @@ public class MainActivity extends Activity {
                 if(adb==null||!(adb.connected||adb.host()!=null)){
                     if(telnet!=null&&telnet.isConnected()){
                         telnet.send(ApkInstall.pmInstallCommand(path)+"\r\n");
-                        append("[已经 Telnet 发出安装命令，看终端输出 Success/Failure]\n");
+                        append("[已经 唤醒通道 发出安装命令，看终端输出 Success/Failure]\n");
                         return;
                     }
-                    append("[装APK失败] ADB/Telnet 都未连接\n"); return;
+                    append("[装APK失败] 调试通道/唤醒通道 都未连接\n"); return;
                 }
                 String out=adb.exec(ApkInstall.pmInstallCommand(path));
                 append(out);
@@ -1010,7 +1430,7 @@ public class MainActivity extends Activity {
                 if(adb!=null&&(adb.connected||adb.host()!=null)){
                     try{ dlOut=adb.exec(cmd); append(dlOut); }
                     catch(Exception e){
-                        append("[http] ADB 下载命令异常: "+e.getMessage()+"（看文件是否已下完）\n");
+                        append("[http] 调试通道 下载命令异常: "+e.getMessage()+"（看文件是否已下完）\n");
                     }
                     String ls="";
                     try{ ls=adb.exec("ls -l "+ApkInstall.shellQuote(remote)+" 2>&1"); }catch(Exception ignored){}
@@ -1018,7 +1438,7 @@ public class MainActivity extends Activity {
                         && http.awaitServed(3000);
                     if(!delivered) append("[http] 下载未确认完成 ls="+ls.trim()+"\n");
                 }else if(telnet!=null&&telnet.isConnected()){
-                    append("[http] 经 Telnet 让盒子下载…\n");
+                    append("[http] 经 唤醒通道 让盒子下载…\n");
                     telnet.send(cmd+"\r\n");
                     delivered=http.awaitServed(120000);
                     if(delivered) Thread.sleep(1000); // let wget flush/close file
@@ -1030,8 +1450,8 @@ public class MainActivity extends Activity {
         // 2) ADB sync/shell push fallback
         if(!delivered){
             if(adb==null||adb.host()==null)
-                throw new IOException("HTTP 推送未成功且 ADB 未连接，无法回退 sync 推送");
-            append("[上传] HTTP 未成功，回退 ADB sync 推送…\n");
+                throw new IOException("HTTP 推送未成功且 调试通道 未连接，无法回退 sync 推送");
+            append("[上传] HTTP 未成功，回退 调试文件传输 推送…\n");
             adb.push(new ByteArrayInputStream(data),remote,data.length);
         }
         // 3) pm install
@@ -1045,9 +1465,9 @@ public class MainActivity extends Activity {
             return ok;
         }else if(telnet!=null&&telnet.isConnected()){
             telnet.send(ApkInstall.pmInstallCommand(remote)+"\r\n");
-            append("[已经 Telnet 发出安装命令，看终端输出 Success/Failure]\n");
+            append("[已经 唤醒通道 发出安装命令，看终端输出 Success/Failure]\n");
             return false; // result unknown via Telnet: don't chain set-home/guard
-        }else throw new IOException("文件已送达但 ADB/Telnet 都断了，手动 pm install -r "+remote);
+        }else throw new IOException("文件已送达但 调试通道/唤醒通道 都断了，手动 pm install -r "+remote);
     }
     private long querySize(Uri uri){
         Cursor c=null;
@@ -1111,7 +1531,7 @@ public class MainActivity extends Activity {
         KeyPair kp=g.generateKeyPair();
         writeFile(priv,kp.getPrivate().getEncoded());
         writeFile(pub,kp.getPublic().getEncoded());
-        append("[已生成本机 ADB 密钥，首次连盒子请在盒子屏幕确认授权]\n");
+        append("[已生成本机 调试通道 密钥，首次连盒子请在盒子屏幕确认授权]\n");
         return kp;
     }
     private byte[] readFile(File f) throws Exception{
@@ -1237,7 +1657,7 @@ public class MainActivity extends Activity {
     }
     private void launchInstall(File apk){
         if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
-            append("[更新] 需要允许 NetTool 安装未知应用，跳设置打开后重新点右上角版本号\n");
+            append("[更新] 需要允许 盒子管家 安装未知应用，跳设置打开后重新点右上角版本号\n");
             try{
                 Intent i=new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:"+getPackageName()));
@@ -1273,7 +1693,12 @@ public class MainActivity extends Activity {
     }
     private void showPage(int idx){
         if(subView!=null) closeAllSub();
+        // 系统日志等非底栏页是三级页：记住从哪个主页面进来的，返回回那里，
+        // 不能让系统返回键直接退出软件
+        if(idx>=4&&curPage>=0&&curPage<4) pageReturn=curPage;
         curPage=idx;
+        // 非底栏页（系统日志）按三级页对待：隐藏底栏，和二级页一致
+        if(navView!=null) navView.setVisibility(idx>=4?View.GONE:View.VISIBLE);
         for(int i=0;i<pages.length;i++)
             if(pages[i]!=null) pages[i].setVisibility(i==idx?View.VISIBLE:View.GONE);
         if(pages[idx]!=null&&rootLayout!=null){
@@ -1286,8 +1711,9 @@ public class MainActivity extends Activity {
         }
         for(int i=0;i<4;i++){
             if(navBtns[i]!=null){
-                navBtns[i].setBackground(rounded(i==idx?0xFFE8EEFF:Color.TRANSPARENT,22));
-                navBtns[i].setTextColor(i==idx?BLUE:MUTED);
+                navBtns[i].setBackground(rounded(i==idx?(darkMode?0xFF24344D:0xFFE3EEFF):Color.TRANSPARENT,22));
+                if(navLabels[i]!=null) navLabels[i].setTextColor(i==idx?BLUE:MUTED);
+                if(navIcons[i]!=null) navIcons[i].setColors(Color.TRANSPARENT,i==idx?BLUE:MUTED);
             }
         }
         if(idx==2&&appPkgs.isEmpty()) loadApps();
@@ -1320,7 +1746,7 @@ public class MainActivity extends Activity {
         showPage(order[next]);
     }
     @Override public boolean dispatchTouchEvent(MotionEvent ev){
-        if(subView!=null||navView==null||navView.getVisibility()!=View.VISIBLE)
+        if(subView!=null||curPage>=4||navView==null||navView.getVisibility()!=View.VISIBLE)
             return super.dispatchTouchEvent(ev);
         switch(ev.getActionMasked()){
             case MotionEvent.ACTION_DOWN:
@@ -1354,12 +1780,12 @@ public class MainActivity extends Activity {
         }
         return super.dispatchTouchEvent(ev);
     }
-    private LinearLayout pageCol(String title){ return pageCol("NETTOOL",title); }
+    private LinearLayout pageCol(String title){ return pageCol("盒子管家",title); }
     private LinearLayout pageCol(String en,String title){
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
         c.setBackgroundColor(BG); c.setPadding(dp(18),dp(16),dp(18),dp(92));
         c.addView(header(en,title));
-        TextView st=tv("先在连接页连上盒子 ADB（默认 5555）",12,false);
+        TextView st=tv("先在连接页连上盒子 调试通道（默认 5555）",12,false);
         st.setTextColor(MUTED); st.setPadding(dp(2),0,0,dp(6)); c.addView(st);
         return c;
     }
@@ -1367,22 +1793,22 @@ public class MainActivity extends Activity {
     private boolean isInstallConnected(){
         return isAdbConnected()||(telnet!=null&&telnet.isConnected()); }
     private String connStatusText(){
-        if(isAdbConnected()) return "已连接电视 ADB，可以直接操作。";
-        if(telnet!=null&&telnet.isConnected()) return "已连接 Telnet（未连 ADB）：装 APK 可用，其他功能需先连 ADB。";
+        if(isAdbConnected()) return "已连接电视 调试通道，可以直接操作。";
+        if(telnet!=null&&telnet.isConnected()) return "已连接 唤醒通道（未连 调试通道）：装 APK 可用，其他功能需先连 调试通道。";
         return "未连接电视：可以先查看本页说明，执行操作时再提示去连接。";
     }
     private TextView connStatusView(){
         TextView t=tv(connStatusText(),12,true);
-        t.setTextColor(isAdbConnected()?0xFF0E9F8A:0xFFF59E0B);
-        t.setBackground(rounded(isAdbConnected()?0xFFE0F5F1:0xFFFFF1DE,14));
+        t.setTextColor(isAdbConnected()?0xFF2FB457:0xFFFF8A2A);
+        t.setBackground(rounded(isAdbConnected()?0xFFE4F6EA:0xFFFFF1DE,14));
         t.setPadding(dp(12),dp(10),dp(12),dp(10));
         return t;
     }
     private boolean adbReady(){
         if(isAdbConnected()) return true;
-        append("[提示] 先连盒子 ADB 再用此功能\n");
+        append("[提示] 先连盒子 调试通道 再用此功能\n");
         new AlertDialog.Builder(this).setTitle("还没有连接电视")
-            .setMessage("这个功能要先连上盒子 ADB（默认 5555）。先 Telnet 登录开 adbd，再切 ADB 连接。")
+            .setMessage("这个功能要先连上盒子 调试通道（默认 5555）。先 唤醒通道 登录开 调试服务，再切 调试通道 连接。")
             .setPositiveButton("去连接",new DialogInterface.OnClickListener(){
                 public void onClick(DialogInterface d,int w){showPage(1);}})
             .setNegativeButton("取消",null).show();
@@ -1395,8 +1821,8 @@ public class MainActivity extends Activity {
                     String out=adb.exec(cmd);
                     append("["+label+"] "+(out.trim().length()>0?out.trim():"已发送")+"\n");
                 }else if(telnet!=null&&telnet.isConnected()){
-                    telnet.send(cmd+"\r\n"); append("["+label+"] 已经 Telnet 发送\n");
-                }else{ append("[未连接] 先连 ADB 或 Telnet\n"); toast("还没有连接电视，先去连接页连 ADB"); }
+                    telnet.send(cmd+"\r\n"); append("["+label+"] 已经 唤醒通道 发送\n");
+                }else{ append("[未连接] 先连 调试通道 或 唤醒通道\n"); toast("还没有连接电视，先去连接页连 调试通道"); }
             }catch(Exception e){append("["+label+" 失败] "+e+"\n");}
         }}).start();
     }
@@ -1404,6 +1830,10 @@ public class MainActivity extends Activity {
         Button b=btn(label,new View.OnClickListener(){public void onClick(View v){
             shellAsync("input keyevent "+code,label);}});
         return b;
+    }
+
+    private View regTool(View v,String title,String sub){
+        v.setTag((title+" "+sub).toLowerCase()); toolItems.add(v); return v;
     }
     private View buildRemotePage(){
         LinearLayout c=pageCol("REMOTE · 操控","遥控器");
@@ -1430,7 +1860,7 @@ public class MainActivity extends Activity {
         addWeighted(row,btn("截图看画面",new View.OnClickListener(){public void onClick(View v){screenshot();}}));
         addWeighted(row,btn("重启盒子",new View.OnClickListener(){public void onClick(View v){rebootDialog();}}));
         c.addView(row,margins(new LinearLayout.LayoutParams(-1,dp(52)),14,0));
-        TextView tip=tv("按键经 ADB input keyevent 发送，盒子没遥控器时用。",12,false);
+        TextView tip=tv("按键经 调试按键 发送，盒子没遥控器时用。",12,false);
         tip.setTextColor(MUTED); c.addView(tip);
         ScrollView sv=new ScrollView(this); sv.addView(c); return sv;
     }
@@ -1441,13 +1871,6 @@ public class MainActivity extends Activity {
         primary(localBtn);
         c.addView(localBtn,margins(new LinearLayout.LayoutParams(-1,dp(52)),8,4));
         LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
-        final EditText filter=edit("","搜索软件名 / 包名");
-        filter.addTextChangedListener(new android.text.TextWatcher(){
-            public void beforeTextChanged(CharSequence s,int a,int b,int d){}
-            public void onTextChanged(CharSequence s,int a,int b,int d){ refreshAppList(s.toString()); }
-            public void afterTextChanged(android.text.Editable s){}});
-        LinearLayout.LayoutParams flp=new LinearLayout.LayoutParams(0,dp(48),2);
-        flp.setMargins(0,0,dp(8),0); row.addView(filter,flp);
         final Button toggle=btn("用户应用",new View.OnClickListener(){public void onClick(View v){
             appSystem=!appSystem; ((Button)v).setText(appSystem?"系统应用":"用户应用"); loadApps(true);}});
         row.addView(toggle,new LinearLayout.LayoutParams(0,dp(48),1));
@@ -1455,7 +1878,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams rlp=new LinearLayout.LayoutParams(0,dp(48),1);
         rlp.setMargins(dp(8),0,0,0); row.addView(refresh,rlp);
         c.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),8,8));
-        appHintTv=tv("未连接电视时列表为空，先去连接页连接 ADB，再点刷新",12,false);
+        appHintTv=tv("未连接电视时列表为空，先去连接页连接 调试通道，再点刷新",12,false);
         appHintTv.setTextColor(MUTED); c.addView(appHintTv);
         appAdapter=new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,new ArrayList<String>()){
             public View getView(int pos,View cv,ViewGroup parent){
@@ -1738,7 +2161,7 @@ public class MainActivity extends Activity {
                 if(got==0&&attempt==2) append("[应用名] 助手三次都没读到（盒子可能不支持 app_process/dex），改用内置中文对照\n");
             }catch(Exception e){
                 append("[应用名] 第"+(attempt+1)+"次读取失败："+e
-                    +"（ADB 可能断开/推送失败，自动重试）\n");
+                    +"（调试通道 可能断开/推送失败，自动重试）\n");
                 try{Thread.sleep(800);}catch(Exception ignored){}
             }
             missing.clear();
@@ -1757,7 +2180,7 @@ public class MainActivity extends Activity {
     }
     private void loadApps(boolean prompt){
         if(adb==null||!(adb.connected||adb.host()!=null)){
-            if(appHintTv!=null)appHintTv.setText("还没有连接电视：先连 ADB（默认 5555），再点刷新");
+            if(appHintTv!=null)appHintTv.setText("还没有连接电视：先连 调试通道（默认 5555），再点刷新");
             if(prompt) adbReady();
             return;
         }
@@ -1771,7 +2194,7 @@ public class MainActivity extends Activity {
                     if(line.startsWith("package:")) list.add(line.substring(8).trim());
                 }
                 Collections.sort(list);
-                appPkgs=list; refreshAppList("");
+                appPkgs=list; refreshAppList(appFilter);
                 handler.post(new Runnable(){public void run(){
                     if(appHintTv!=null)appHintTv.setText("共 "+appPkgs.size()+" 个，正在读取软件名…");}});
                 final int named=fetchAppLabels(list);
@@ -1784,7 +2207,7 @@ public class MainActivity extends Activity {
                         if(lb==null) return -1;
                         int c=la.compareTo(lb); return c!=0?c:a.compareTo(b);
                     }});
-                refreshAppList("");
+                refreshAppList(appFilter);
                 handler.post(new Runnable(){public void run(){
                     if(appHintTv!=null)appHintTv.setText("共 "+appPkgs.size()+" 个（"
                         +named+" 个有软件名），点应用可启动/冻结/卸载");}});
@@ -1794,7 +2217,7 @@ public class MainActivity extends Activity {
                 append("[应用列表失败] "+e+"\n");
                 handler.post(new Runnable(){public void run(){
                     if(appHintTv!=null)appHintTv.setText("读取失败："+e.getMessage()
-                        +"（ADB 可能已断开，去连接页重连后点刷新）");}});
+                        +"（调试通道 可能已断开，去连接页重连后点刷新）");}});
             }
         }}).start();
     }
@@ -1829,25 +2252,24 @@ public class MainActivity extends Activity {
             else if(what==10)restorePage(); else if(what==11)channelPage();
             else if(what==12)autostartPage(); else if(what==13)emergencyPage();
             else if(what==14)localAppsPage(); else if(what==15)zteCalcDialog();
-            else if(what==16)remotePage(); else if(what==17)adbGuidePage();
+            else if(what==16)remotePage(); else if(what==17)adbGuidePage(); else if(what==18)diagnosticReport();
         }};
     }
-    private void divider(LinearLayout c){
+    private View divider(LinearLayout c){
         View d=new View(this); d.setBackgroundColor(GREY);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));
-        lp.setMargins(dp(74),0,dp(16),0); c.addView(d,lp);
+        lp.setMargins(dp(74),0,dp(16),0); c.addView(d,lp); return d;
     }
     private View buildHomePage(){
+        toolItems.clear(); toolChrome.clear(); toolQuickCard=null;
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackgroundColor(BG); c.setPadding(dp(18),dp(16),dp(18),dp(92));
+        c.setBackgroundColor(BG); c.setPadding(dp(18),dp(16),dp(18),dp(16));
         c.addView(header("TOOLS · 快捷工具","工具"));
         // device status card
         LinearLayout dev=whiteCard();
         LinearLayout devRow=new LinearLayout(this); devRow.setOrientation(LinearLayout.HORIZONTAL);
         devRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView ic=tv("▣",22,true); ic.setTextColor(BLUE); ic.setGravity(Gravity.CENTER);
-        ic.setBackground(rounded(0xFFE8EEFF,18));
-        devRow.addView(ic,new LinearLayout.LayoutParams(dp(56),dp(56)));
+        devRow.addView(moduleIcon("device",0xFFE3EEFF,BLUE),new LinearLayout.LayoutParams(dp(56),dp(56)));
         LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
         tx.setPadding(dp(14),0,0,0);
         deviceStatusTv=tv("还没有连接电视",19,true); tx.addView(deviceStatusTv);
@@ -1860,43 +2282,50 @@ public class MainActivity extends Activity {
         addWeighted(devBtns,btn("自动查找",act(1)));
         addWeighted(devBtns,btn("设备摘要",act(2)));
         dev.addView(devBtns,margins(new LinearLayout.LayoutParams(-1,dp(46)),14,0));
-        c.addView(dev,margins(new LinearLayout.LayoutParams(-1,-2),8,0));
+        c.addView(dev,margins(new LinearLayout.LayoutParams(-1,-2),8,0)); toolChrome.add(dev);
 
-        c.addView(section("REMOTE · 操控","遥控与工具"));
-        addPair(c,featureCard("▦",0xFFE8EEFF,BLUE,"遥控器","手机变电视遥控器",act(16)),
-                  featureCard("◎",0xFFE0F5F1,0xFF0E9F8A,"截图","一键截取电视画面",act(0)));
-        addPair(c,featureCard("⚡",0xFFFFF1DE,0xFFF59E0B,"开启 ADB","各品牌电视开启方法",act(17)),
-                  featureCard(">_",0xFFEEF1F6,TEXT,"Shell","命令行控制电视",go(1)));
+        { View sec=section("REMOTE · 操控","遥控与工具"); c.addView(sec); toolChrome.add(sec); }
+        addPair(c,regTool(featureCard("remote",0xFFE3EEFF,BLUE,"遥控器","手机变电视遥控器",act(16)),"遥控器","手机变电视遥控器"),
+                  regTool(featureCard("screenshot",0xFFE4F6EA,0xFF2FB457,"截图","一键截取电视画面",act(0)),"截图","一键截取电视画面"));
+        addPair(c,regTool(featureCard("adb",0xFFFFF1DE,0xFFFF8A2A,"开启调试通道","各品牌电视开启方法",act(17)),"开启调试通道","各品牌电视开启方法"),
+                  regTool(featureCard("shell",0xFFEEF0F3,0xFF191919,"Shell","命令行控制电视",go(1)),"Shell","命令行控制电视"));
 
-        c.addView(section("APPS · 应用","应用与文件"));
-        addPair(c,featureCard("▤",0xFFE8EEFF,BLUE,"应用管理","管理电视已装应用",go(2)),
-                  featureCard("▭",0xFFF0EAFE,0xFF8B5CF6,"文件管理","手机与电视互传",act(3)));
-        addPair(c,featureCard("▥",0xFFE0F5F1,0xFF0E9F8A,"本机应用","把手机应用装到电视",act(14)),
-                  featureCard("≡",0xFFEEF1F6,MUTED,"系统日志","查看设备运行日志",act(7)));
+        { View sec=section("APPS · 应用","应用与文件"); c.addView(sec); toolChrome.add(sec); }
+        addPair(c,regTool(featureCard("apps",0xFFE3EEFF,BLUE,"应用管理","管理电视已装应用",go(2)),"应用管理","管理电视已装应用"),
+                  regTool(featureCard("files",0xFFF1E9FF,0xFF8B5CF6,"文件互传","手机与盒子经 调试通道 互传",act(3)),"文件互传","手机与盒子经 调试通道 互传"));
+        addPair(c,regTool(featureCard("local",0xFFE4F6EA,0xFF2FB457,"本机应用","把手机应用装到电视",act(14)),"本机应用","把手机应用装到电视"),
+                  regTool(featureCard("log",0xFFEEF0F3,0xFF64748B,"系统日志","查看设备运行日志",act(7)),"系统日志","查看设备运行日志"));
 
-        c.addView(section("QUICK · 快捷","快捷功能"));
+        { View sec=section("QUICK · 快捷","快捷功能"); c.addView(sec); toolChrome.add(sec); }
         LinearLayout quick=new LinearLayout(this); quick.setOrientation(LinearLayout.VERTICAL);
         quick.setBackground(rounded(CARD,26)); quick.setElevation(dp(1));
         quick.setPadding(0,dp(6),0,dp(6));
         Object[][] rows={
-            {"▣",0xFFE0F5F1,0xFF0E9F8A,"安装 TV 桌面","多个电视桌面可选，装好设为默认",4},
-            {"⛨",0xFFF0EAFE,0xFF8B5CF6,"桌面守护","守护桌面不被抢占",8},
-            {"⌕",0xFFE8EEFF,BLUE,"电视精简","识别预装应用，勾选即删",9},
-            {"↩",0xFFF0EAFE,0xFF8B5CF6,"恢复已卸载应用","删错了用这个，一键装回",10},
-            {"⇩",0xFFFFF1DE,0xFFF59E0B,"APK 安装至电视","选安装包，点一个就装",6},
-            {"∿",0xFFE0F5F1,0xFF0E9F8A,"传输通道体检","七条通道一次测完",11},
-            {"⚡",0xFFF0EAFE,0xFF8B5CF6,"自启管理","禁止应用后台自启",12},
-            {"▦",0xFFEEF1F6,MUTED,"桌面应急","黑屏/桌面丢了才用",13},
-            {"↻",0xFFE8EEFF,BLUE,"重启快捷","重启 / 重启到 recovery",5},
-            {"#",0xFFFFF1DE,0xFFF59E0B,"ADB 动态密码","中兴盒子动态密码计算",15}
+            {"log",0xFFE3EEFF,BLUE,"诊断报告","连接/端口/VPN/设备信息一键生成",18},
+            {"scan",0xFFF1E9FF,0xFF8B5CF6,"扫描 IP 找盒子","扫 5555/3000/23 并验回显",1},
+            {"files",0xFFE4F6EA,0xFF2FB457,"文件互传","推送到盒子 / 从盒子拉取",3},
+            {"desktop",0xFFE4F6EA,0xFF2FB457,"安装 TV 桌面","多个电视桌面可选，装好设为默认",4},
+            {"guard",0xFFE3EEFF,BLUE,"桌面守护","守护桌面不被抢占",8},
+            {"slim",0xFFFFF1DE,0xFFFF8A2A,"电视精简","识别预装应用，勾选即删",9},
+            {"restore",0xFFE4F6EA,0xFF2FB457,"恢复已卸载应用","删错了用这个，一键装回",10},
+            {"install",0xFFE3EEFF,BLUE,"APK 安装至电视","选安装包，点一个就装",6},
+            {"channel",0xFFF1E9FF,0xFF8B5CF6,"传输通道体检","七条通道一次测完",11},
+            {"autostart",0xFFE4F6EA,0xFF2FB457,"自启管理","禁止应用后台自启",12},
+            {"emergency",0xFFFFE8E5,RED,"桌面应急","黑屏/桌面丢了才用",13},
+            {"reboot",0xFFE3EEFF,BLUE,"重启快捷","重启 / 重启到 recovery",5},
+            {"password",0xFFFFF1DE,0xFFFF8A2A,"调试动态密码","中兴盒子动态密码计算",15}
         };
         for(int i=0;i<rows.length;i++){
-            if(i>0)divider(quick);
-            quick.addView(listRow((String)rows[i][0],(Integer)rows[i][1],(Integer)rows[i][2],
-                (String)rows[i][3],(String)rows[i][4],act((Integer)rows[i][5])));
+            if(i>0)toolChrome.add(divider(quick));
+            quick.addView(regTool(listRow((String)rows[i][0],(Integer)rows[i][1],(Integer)rows[i][2],
+                (String)rows[i][3],(String)rows[i][4],act((Integer)rows[i][5])),
+                (String)rows[i][3],(String)rows[i][4]));
         }
+        toolQuickCard=quick;
         c.addView(quick);
-        ScrollView sv=new ScrollView(this); sv.setBackgroundColor(BG); sv.addView(c); return sv;
+        c.setPadding(dp(18),dp(16),dp(18),dp(92));
+        ScrollView sv=new ScrollView(this); sv.setBackgroundColor(BG); sv.addView(c);
+        return sv;
     }
     private View buildSettingsPage(){
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
@@ -1905,28 +2334,28 @@ public class MainActivity extends Activity {
         c.addView(section("CONNECTION","连接偏好"));
         LinearLayout conn=new LinearLayout(this); conn.setOrientation(LinearLayout.VERTICAL);
         conn.setBackground(rounded(CARD,26)); conn.setElevation(dp(1)); conn.setPadding(0,dp(6),0,dp(6));
-        View adbRow=listRow("⇄",0xFFE8EEFF,BLUE,"默认 ADB 端口",prefs.getString("def_adb_port","5555"),
-            new View.OnClickListener(){public void onClick(View v){editPref("def_adb_port","默认 ADB 端口","5555",true);}});
+        View adbRow=listRow("port",0xFFE3EEFF,BLUE,"默认 调试通道 端口",prefs.getString("def_adb_port","5555"),
+            new View.OnClickListener(){public void onClick(View v){editPref("def_adb_port","默认 调试通道 端口","5555",true);}});
         setAdbPortSub=rowSub(adbRow); conn.addView(adbRow);
         divider(conn);
-        View telRow=listRow("⚡",0xFFE0F5F1,0xFF0E9F8A,"默认 Telnet 端口",prefs.getString("def_telnet_port","23"),
-            new View.OnClickListener(){public void onClick(View v){editPref("def_telnet_port","默认 Telnet 端口","23",true);}});
+        View telRow=listRow("telnet",0xFFE4F6EA,0xFF2FB457,"默认 唤醒通道 端口",prefs.getString("def_telnet_port","23"),
+            new View.OnClickListener(){public void onClick(View v){editPref("def_telnet_port","默认 唤醒通道 端口","23",true);}});
         setTelnetPortSub=rowSub(telRow); conn.addView(telRow);
         divider(conn);
         String sp=prefs.getString("scan_prefix","");
-        View scanRow=listRow("⌕",0xFFF0EAFE,0xFF8B5CF6,"扫描网段",sp.length()>0?sp+"0/24":"自动（跟随当前 IP）",
+        View scanRow=listRow("scan",0xFFF1E9FF,0xFF8B5CF6,"扫描网段",sp.length()>0?sp+"0/24":"自动（跟随当前 IP）",
             new View.OnClickListener(){public void onClick(View v){editPref("scan_prefix","扫描网段前缀，如 192.168.10.（留空自动）","",false);}});
         setScanSub=rowSub(scanRow); conn.addView(scanRow);
         divider(conn);
-        conn.addView(listRow("⇄",0xFFFFF1DE,0xFFF59E0B,"连接电视","Telnet / ADB 终端",go(1)));
+        conn.addView(listRow("connect",0xFFFFF1DE,0xFFFF8A2A,"连接电视","唤醒通道 / 调试通道 终端",go(1)));
         c.addView(conn);
         c.addView(section("MAINTENANCE","维护"));
         LinearLayout maint=new LinearLayout(this); maint.setOrientation(LinearLayout.VERTICAL);
         maint.setBackground(rounded(CARD,26)); maint.setElevation(dp(1)); maint.setPadding(0,dp(6),0,dp(6));
-        maint.addView(listRow("⇩",0xFFF0EAFE,0xFF8B5CF6,"检查更新","当前 v"+appVersion()+"，点此检查",
+        maint.addView(listRow("update",0xFFE3EEFF,BLUE,"检查更新","当前 v"+appVersion()+"，点此检查",
             new View.OnClickListener(){public void onClick(View v){updateDialog();}}));
         divider(maint);
-        View autoRow=listRow("◉",0xFFE8EEFF,BLUE,"自动检查更新",prefs.getBoolean("auto_update",true)?"开":"关",
+        View autoRow=listRow("autoupdate",0xFFE4F6EA,0xFF2FB457,"自动检查更新",prefs.getBoolean("auto_update",true)?"开":"关",
             new View.OnClickListener(){public void onClick(View v){
                 boolean nv=!prefs.getBoolean("auto_update",true);
                 prefs.edit().putBoolean("auto_update",nv).apply();
@@ -1937,13 +2366,24 @@ public class MainActivity extends Activity {
                 append("[设置] 自动检查更新 "+(nv?"开":"关")+"\n");}});
         setAutoUpdateSub=rowSub(autoRow); maint.addView(autoRow);
         divider(maint);
-        maint.addView(listRow("⛨",0xFFE8EEFF,BLUE,"系统日志","查看设备运行日志",act(7)));
+        View darkRow=listRow("settings",0xFFEEF0F3,0xFF64748B,"深色模式",themeModeLabel(),
+            new View.OnClickListener(){public void onClick(View v){
+                final String[] opts={"跟随系统","浅色","深色"};
+                new AlertDialog.Builder(MainActivity.this).setTitle("深色模式")
+                    .setSingleChoiceItems(opts,themeMode,new DialogInterface.OnClickListener(){
+                        public void onClick(DialogInterface d,int w){
+                            prefs.edit().putInt("theme_mode",w).remove("dark_mode").commit();
+                            d.dismiss(); recreate();
+                        }}).setNegativeButton("取消",null).show();}});
+        setDarkSub=rowSub(darkRow); maint.addView(darkRow);
+        divider(maint);
+        maint.addView(listRow("log",0xFFEEF0F3,0xFF64748B,"系统日志","查看设备运行日志",act(7)));
         divider(maint);
         // 装 APK 只保留连接页「装APK」一个入口（工具页快捷同走 installApkMenu），
         // 设置里不再重复放「安装包」，避免两个入口看着冲突
-        maint.addView(listRow("▥",0xFFE0F5F1,0xFF0E9F8A,"本机应用","把手机应用装到电视",act(14)));
+        maint.addView(listRow("local",0xFFE4F6EA,0xFF2FB457,"本机应用","把手机应用装到电视",act(14)));
         c.addView(maint);
-        TextView ver=tv("NetTool v"+appVersion()+"（versionCode "+appVersionCode()+"）",12,false);
+        TextView ver=tv("盒子管家 v"+appVersion()+"（原 NetTool，versionCode "+appVersionCode()+"）",12,false);
         ver.setTextColor(MUTED); ver.setGravity(Gravity.CENTER);
         c.addView(ver,margins(new LinearLayout.LayoutParams(-1,-2),18,0));
         ScrollView sv=new ScrollView(this); sv.setBackgroundColor(BG); sv.addView(c); return sv;
@@ -1995,6 +2435,12 @@ public class MainActivity extends Activity {
     }
     private View buildLogPage(){
         LinearLayout c=pageCol("LOG · 日志","系统日志");
+        Button logBack=btn("‹",new View.OnClickListener(){
+            public void onClick(View v){showPage(pageReturn);}});
+        logBack.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,26);
+        logBack.setBackground(rounded(CARD,24)); logBack.setElevation(dp(1));
+        logBack.setContentDescription("返回上级页面");
+        c.addView(logBack,0,new LinearLayout.LayoutParams(dp(48),dp(48)));
         LinearLayout card=whiteCard();
         logKeyword=edit("","关键词筛选，如 error / 包名 / Activity");
         card.addView(logKeyword,new LinearLayout.LayoutParams(-1,dp(48)));
@@ -2029,11 +2475,11 @@ public class MainActivity extends Activity {
         card.addView(br,margins(new LinearLayout.LayoutParams(-1,dp(46)),10,0));
         c.addView(card);
         ScrollView sv=new ScrollView(this); sv.setBackground(rounded(DARK,24));
-        logOutput=new TextView(this); logOutput.setTextColor(0xFFE8F2F8);
+        logOutput=new TextView(this); logOutput.setTextColor(0xFFE8EAED);
         logOutput.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,11);
         logOutput.setTypeface(android.graphics.Typeface.MONOSPACE);
         logOutput.setTextIsSelectable(true); logOutput.setPadding(dp(12),dp(10),dp(12),dp(10));
-        logOutput.setText("连上盒子 ADB 后点「刷新日志」。可按关键词、行数、级别筛选。");
+        logOutput.setText("连上盒子 调试通道 后点「刷新日志」。可按关键词、行数、级别筛选。");
         sv.addView(logOutput);
         c.addView(sv,margins(new LinearLayout.LayoutParams(-1,0,1),12,0));
         paintChips(logLineBtns,1); paintChips(logLevelBtns,0);
@@ -2041,7 +2487,7 @@ public class MainActivity extends Activity {
     }
     private void loadLog(){
         if(adb==null||!(adb.connected||adb.host()!=null)){
-            logOutput.setText("未连接 ADB。先到「连接」页连上盒子（默认 5555）。"); return;
+            logOutput.setText("未连接 调试通道。先到「连接」页连上盒子（默认 5555）。"); return;
         }
         final String kw=logKeyword.getText().toString().trim().toLowerCase();
         final String lvl=logLevel; final int lines=logLines;
@@ -2280,7 +2726,7 @@ public class MainActivity extends Activity {
             cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,name);
             cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/png");
             if(Build.VERSION.SDK_INT>=29)
-                cv.put("relative_path","Pictures/NetTool");
+                cv.put("relative_path","Pictures/盒子管家");
             Uri uri=getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cv);
             OutputStream o=getContentResolver().openOutputStream(uri);
             o.write(png); o.close();
@@ -2310,46 +2756,174 @@ public class MainActivity extends Activity {
         }catch(Exception ignored){}
         return "192.168.1.";
     }
+    private boolean vpnActive(){
+        try{
+            ConnectivityManager cm=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
+            if(cm!=null){
+                for(Network n:cm.getAllNetworks()){
+                    NetworkCapabilities c=cm.getNetworkCapabilities(n);
+                    if(c!=null&&c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+                }
+            }
+        }catch(Exception ignored){}
+        try{
+            Enumeration<java.net.NetworkInterface> en=java.net.NetworkInterface.getNetworkInterfaces();
+            while(en.hasMoreElements()){
+                String nm=en.nextElement().getName().toLowerCase(Locale.US);
+                if(nm.startsWith("tun")||nm.startsWith("ppp")||nm.contains("vpn")) return true;
+            }
+        }catch(Exception ignored){}
+        return false;
+    }
+    private String localIpsText(){
+        StringBuilder sb=new StringBuilder();
+        try{
+            Enumeration<java.net.NetworkInterface> en=java.net.NetworkInterface.getNetworkInterfaces();
+            while(en.hasMoreElements()){
+                java.net.NetworkInterface ni=en.nextElement();
+                Enumeration<java.net.InetAddress> addrs=ni.getInetAddresses();
+                while(addrs.hasMoreElements()){
+                    java.net.InetAddress a=addrs.nextElement();
+                    if(a instanceof java.net.Inet4Address&&!a.isLoopbackAddress()){
+                        if(sb.length()>0)sb.append("，");
+                        sb.append(ni.getName()).append(" ").append(a.getHostAddress());
+                    }
+                }
+            }
+        }catch(Exception ignored){}
+        return sb.length()>0?sb.toString():"（未读到）";
+    }
+    private volatile int scanGen=0;
     private void scanDialog(){
         final String prefix=localPrefix();
-        final int scanPort; {int sp=5555; try{sp=Integer.parseInt(prefs.getString("def_adb_port","5555"));}catch(Exception e){} scanPort=sp;}
+        final int gen=++scanGen;
+        final int[] ports={5555,3000,23,2323};
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(12),dp(8),dp(12),dp(8));
-        final TextView prog=tv("扫描 "+prefix+"1-254 的 "+scanPort+" 端口…",12,false);
+        final TextView prog=tv("扫描 "+prefix+"1-254 的 5555/3000/23/2323…",12,false);
         prog.setTextColor(MUTED); box.addView(prog);
+        if(vpnActive()){
+            TextView warn=tv("检测到 VPN/代理在运行：扫描可能被拦截或假连接。建议关 VPN，或在代理里开局域网直连/分流后再扫。结果已按回显验证，假连接不会列出。",12,true);
+            warn.setTextColor(RED); box.addView(warn);
+        }
         final ArrayAdapter<String> adapter=new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,new ArrayList<String>());
+        final List<String[]> hits=Collections.synchronizedList(new ArrayList<String[]>());
         ListView lv=new ListView(this); lv.setAdapter(adapter);
-        box.addView(lv,new LinearLayout.LayoutParams(-1,dp(300)));
-        final AlertDialog dlg=new AlertDialog.Builder(this).setTitle("局域网盒子（ADB "+scanPort+"）")
-            .setView(box).setNegativeButton("关闭",null).create();
+        box.addView(lv,new LinearLayout.LayoutParams(-1,dp(320)));
+        final AlertDialog dlg=new AlertDialog.Builder(this).setTitle("扫描 IP 找盒子（"+prefix+"0/24）")
+            .setView(box).setNegativeButton("关闭",new DialogInterface.OnClickListener(){
+                public void onClick(DialogInterface d,int w){scanGen++;}}).create();
+        dlg.setOnCancelListener(new DialogInterface.OnCancelListener(){
+            public void onCancel(DialogInterface d){scanGen++;}});
         lv.setOnItemClickListener(new AdapterView.OnItemClickListener(){
             public void onItemClick(AdapterView<?> parent,View v,int pos,long id){
-                String ip=adapter.getItem(pos);
-                ipEt.setText(ip); setMode(true); portEt.setText(String.valueOf(scanPort));
+                String[] h=hits.get(pos); String ip=h[0]; int port=Integer.parseInt(h[1]);
+                ipEt.setText(ip);
+                if(port==5555){ setMode(true); portEt.setText("5555"); }
+                else{ setMode(false); portEt.setText(String.valueOf(port)); }
                 saveHistory(ip); dlg.dismiss(); showPage(1);
-                append("[扫描] 已填 "+ip+":"+scanPort+"，点连接\n");
+                append("[扫描] 已填 "+ip+":"+port+"（"+h[2]+"），点连接\n");
             }});
         dlg.show();
         new Thread(new Runnable(){public void run(){
-            java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(48);
+            java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(64);
             final List<java.util.concurrent.Future<?>> futs=new ArrayList<java.util.concurrent.Future<?>>();
             for(int i=1;i<255;i++){
                 final String ip=prefix+i;
-                futs.add(pool.submit(new Runnable(){public void run(){
-                    java.net.Socket s=new java.net.Socket();
-                    try{
-                        s.connect(new java.net.InetSocketAddress(ip,scanPort),350);
+                for(final int port:ports){
+                    futs.add(pool.submit(new Runnable(){public void run(){
+                        if(gen!=scanGen) return;
+                        java.net.Socket sk=new java.net.Socket();
+                        boolean open=false;
+                        try{ sk.connect(new java.net.InetSocketAddress(ip,port),320); open=true; }
+                        catch(Exception ignored){} finally{try{sk.close();}catch(Exception ignored){}}
+                        if(!open||gen!=scanGen) return;
+                        // verify with banner/handshake: bare TCP via VPN TUN is not trusted
+                        PortProbe.Result r=PortProbe.probeOne(ip,port);
+                        if(r.kind==PortProbe.Kind.CLOSED||r.kind==PortProbe.Kind.SILENT) return;
+                        final String label=(port==5555?"调试通道 ":"唤醒/服务 ")+port+" · "+r.label()
+                            +(r.banner.length()>0?" 「"+r.banner+"」":"");
                         handler.post(new Runnable(){public void run(){
-                            adapter.add(ip); adapter.notifyDataSetChanged();
-                            prog.setText("已找到 "+adapter.getCount()+" 台，点选填入");}});
-                    }catch(Exception ignored){} finally{try{s.close();}catch(Exception ignored){}}
-                }}));
+                            if(gen!=scanGen) return;
+                            hits.add(new String[]{ip,String.valueOf(port),label});
+                            adapter.add(ip+"  "+label); adapter.notifyDataSetChanged();
+                            prog.setText("已找到 "+adapter.getCount()+" 个服务，点选填入（扫描中…）");}});
+                    }}));
+                }
             }
             for(java.util.concurrent.Future<?> f:futs){try{f.get();}catch(Exception ignored){}}
             pool.shutdown();
             handler.post(new Runnable(){public void run(){
-                prog.setText(adapter.getCount()>0?"扫描完成，找到 "+adapter.getCount()+" 台，点选填入"
-                    :"没扫到开 "+scanPort+" 的设备，先 Telnet 开 ADB");}});
+                if(gen!=scanGen) return;
+                prog.setText(adapter.getCount()>0?"扫描完成，找到 "+adapter.getCount()+" 个服务，点选填入"
+                    :"没扫到有回显的 5555/3000/23/2323。确认盒子开机、手机与盒子同一 Wi-Fi、关 VPN/代理后再扫");}});
+        }}).start();
+    }
+    // ---- diagnostic report ----
+    private void diagnosticReport(){
+        final String ip=ipEt.getText().toString().trim();
+        final String port=portEt.getText().toString().trim();
+        final String mode=adbMode?"调试通道":"唤醒通道";
+        final String status=statusTv==null?"":statusTv.getText().toString();
+        final String note=noteTv!=null&&noteTv.getVisibility()==View.VISIBLE?noteTv.getText().toString():"";
+        toast("生成诊断报告中…");
+        append("[诊断报告] 生成中（探测 "+ip+" 常见端口）…\n");
+        new Thread(new Runnable(){public void run(){
+            StringBuilder sb=new StringBuilder();
+            sb.append("盒子管家 诊断报告\n");
+            sb.append("时间: ").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",Locale.US).format(new Date())).append("\n");
+            sb.append("盒子管家: v").append(appVersion()).append(" (").append(appVersionCode()).append(")\n");
+            sb.append("手机: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
+              .append(" Android ").append(Build.VERSION.RELEASE).append(" SDK ").append(Build.VERSION.SDK_INT).append("\n");
+            sb.append("手机 IP: ").append(localIpsText()).append("\n");
+            boolean vpn=vpnActive();
+            sb.append("VPN/代理: ").append(vpn?"检测到在运行（可能拦截局域网连接，建议关 VPN 或开局域网直连分流）":"未检测到").append("\n");
+            sb.append("目标: ").append(ip).append(":").append(port).append(" 模式 ").append(mode);
+            if(note.length()>0) sb.append(" ").append(note);
+            sb.append("\n连接状态: ").append(status).append("\n");
+            sb.append("调试通道: ").append(isAdbConnected()?"已连接":"未连接")
+              .append(" 唤醒通道: ").append(telnet!=null&&telnet.isConnected()?"已连接":"未连接").append("\n");
+            if(ip.length()>0&&!ip.endsWith(".")){
+                sb.append("\n端口探测（有回显才算真服务）:\n");
+                List<PortProbe.Result> all=PortProbe.scan(ip,PortProbe.parsePorts("23,3000,2323,5555,8080"),null);
+                boolean any=false;
+                for(PortProbe.Result r:all){ sb.append("  ").append(r.line()).append("\n");
+                    if(r.kind!=PortProbe.Kind.CLOSED&&r.kind!=PortProbe.Kind.SILENT) any=true; }
+                if(!any) sb.append("结论: 目标端口都无回显。查盒子是否开机、IP 是否变了、手机与盒子是否同一 Wi-Fi")
+                    .append(vpn?"、先关 VPN/代理再试":"").append("。\n");
+            }else sb.append("\n端口探测: 未填完整目标 IP，跳过。\n");
+            if(isAdbConnected()){
+                try{
+                    String out=adb.exec("echo 型号: $(getprop ro.product.model); echo 品牌: $(getprop ro.product.brand);"
+                        +" echo Android: $(getprop ro.build.version.release) SDK $(getprop ro.build.version.sdk);"
+                        +" echo CPU: $(getprop ro.product.cpu.abi); wm size; df -h /data 2>/dev/null | tail -1");
+                    sb.append("\n盒子信息:\n").append(out.trim()).append("\n");
+                }catch(Exception e){ sb.append("\n盒子信息读取失败: ").append(e).append("\n"); }
+            }
+            final String report=sb.toString();
+            handler.post(new Runnable(){public void run(){
+                if(isFinishing()||isDestroyed())return;
+                append("[诊断报告已生成]\n"+report+"\n");
+                TextView t=new TextView(MainActivity.this); t.setText(report);
+                t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,12);
+                t.setTypeface(android.graphics.Typeface.MONOSPACE); t.setTextIsSelectable(true);
+                t.setPadding(dp(14),dp(10),dp(14),dp(10));
+                ScrollView sv=new ScrollView(MainActivity.this); sv.addView(t);
+                new AlertDialog.Builder(MainActivity.this).setTitle("诊断报告").setView(sv)
+                .setPositiveButton("复制",new DialogInterface.OnClickListener(){
+                    public void onClick(DialogInterface d,int w){
+                        android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                        if(cm!=null)cm.setPrimaryClip(ClipData.newPlainText("盒子管家诊断报告",report));
+                        toast("已复制");}})
+                .setNeutralButton("分享",new DialogInterface.OnClickListener(){
+                    public void onClick(DialogInterface d,int w){
+                        Intent i=new Intent(Intent.ACTION_SEND); i.setType("text/plain");
+                        i.putExtra(Intent.EXTRA_SUBJECT,"盒子管家 诊断报告");
+                        i.putExtra(Intent.EXTRA_TEXT,report);
+                        try{startActivity(Intent.createChooser(i,"分享诊断报告"));}
+                        catch(Exception e){append("[分享失败] "+e+"\n");}}})
+                .setNegativeButton("关闭",null).show();
+            }});
         }}).start();
     }
     // ---- device summary / reboot ----
@@ -2391,8 +2965,8 @@ public class MainActivity extends Activity {
     }
     // ---- files push/pull ----
     private void filesDialog(){
-        new AlertDialog.Builder(this).setTitle("文件推送/拉取"+"\n"+connStatusText())
-        .setItems(new String[]{"推送手机文件到盒子","从盒子拉取文件","浏览盒子目录"},
+        new AlertDialog.Builder(this).setTitle("文件互传（经 调试通道）"+"\n"+connStatusText())
+        .setItems(new String[]{"推送手机文件到盒子","从盒子拉取文件到手机","浏览盒子目录"},
         new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
             if(w==0) pushFileDialog(); else if(w==1) pullFileDialog(); else browseDialog();
         }}).show();
@@ -2423,9 +2997,15 @@ public class MainActivity extends Activity {
         append("[推送] "+name+" -> "+pushDestDir+"\n");
         new Thread(new Runnable(){public void run(){
             try{
+                long sz=querySize(uri);
                 InputStream in=getContentResolver().openInputStream(uri);
-                adb.push(in,pushDestDir+name,querySize(uri));
-                append("[推送完成] "+pushDestDir+name+"\n");
+                adb.push(in,pushDestDir+name,sz);
+                String remote=pushDestDir+name;
+                long got=-1;
+                try{ got=parseFirstLong(adb.exec("wc -c < '"+remote.replace("'","'\\''")+"' 2>/dev/null")); }catch(Exception ignored){}
+                if(sz>0&&got>=0&&got!=sz) append("[推送大小对不上] 应 "+sz+" 字节，盒子上 "+got+" 字节，请重试\n");
+                else append("[推送完成] "+remote+(got>=0?" ("+(got/1024)+"KB，已校验)":"")+"\n");
+                toast("推送完成："+name);
             }catch(Exception e){append("[推送失败] "+e+"\n");}
         }}).start();
     }
@@ -2674,7 +3254,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable(){public void run(){
             try{
                 if(adb==null||!(adb.connected||adb.host()!=null)){
-                    guardLog("[桌面守护] ADB 未连接，守护暂停\n"); return;
+                    guardLog("[桌面守护] 调试通道 未连接，守护暂停\n"); return;
                 }
                 String focus=adb.execTimeout(
                     "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus",8000);
@@ -2701,7 +3281,7 @@ public class MainActivity extends Activity {
     private void desktopGuardDialog(){
         if(guardOn){desktopGuardDialogRun();return;}
         new AlertDialog.Builder(this).setTitle("桌面守护")
-        .setMessage(connStatusText()+"\n\n"+"原厂桌面老抢占主页时用：选一个已装桌面，NetTool 每 6 秒经 ADB 检查前台，不在就自动拉回。\n\n· 盒子上不常驻，手机要保持 NetTool 打开并连着盒子。\n· 守护版桌面（HaloTV/Aerial 守护版）自带守护，装了可不用这里。\n· 先在「安装 TV 桌面」装好并设为默认，守护效果最好。")
+        .setMessage(connStatusText()+"\n\n"+"原厂桌面老抢占主页时用：选一个已装桌面，盒子管家 每 6 秒经 调试通道 检查前台，不在就自动拉回。\n\n· 盒子上不常驻，手机要保持 盒子管家 打开并连着盒子。\n· 守护版桌面（HaloTV/Aerial 守护版）自带守护，装了可不用这里。\n· 先在「安装 TV 桌面」装好并设为默认，守护效果最好。")
         .setPositiveButton("开始",new DialogInterface.OnClickListener(){
             public void onClick(DialogInterface d,int w){desktopGuardDialogRun();}})
         .setNegativeButton("取消",null).show();
@@ -2709,7 +3289,7 @@ public class MainActivity extends Activity {
     private void desktopGuardDialogRun(){
         if(guardOn){
             new AlertDialog.Builder(this).setTitle("桌面守护运行中")
-            .setMessage("守护桌面："+guardPkg+"\n每 6 秒经 ADB 检查，不在前台就拉起。手机要保持 NetTool 打开并连着盒子，盒子上不常驻。")
+            .setMessage("守护桌面："+guardPkg+"\n每 6 秒经 调试通道 检查，不在前台就拉起。手机要保持 盒子管家 打开并连着盒子，盒子上不常驻。")
             .setPositiveButton("停止守护",new DialogInterface.OnClickListener(){
                 public void onClick(DialogInterface d,int w){
                     guardOn=false; handler.removeCallbacks(guardTick);
@@ -2737,7 +3317,7 @@ public class MainActivity extends Activity {
     
     private void desktopEmergencyDialog(){
         new AlertDialog.Builder(this).setTitle("桌面应急")
-        .setMessage(connStatusText()+"\n\n"+"高风险操作，只在桌面坏了/黑屏时用。\n\n可查看当前默认桌面、立即拉起、设为默认、停用原厂桌面、恢复启用。停用原厂前先确认另一个桌面能正常打开并已设默认，否则可能黑屏。真黑屏了重新打开 NetTool 点恢复即可。")
+        .setMessage(connStatusText()+"\n\n"+"高风险操作，只在桌面坏了/黑屏时用。\n\n可查看当前默认桌面、立即拉起、设为默认、停用原厂桌面、恢复启用。停用原厂前先确认另一个桌面能正常打开并已设默认，否则可能黑屏。真黑屏了重新打开 盒子管家 点恢复即可。")
         .setPositiveButton("开始",new DialogInterface.OnClickListener(){
             public void onClick(DialogInterface d,int w){desktopEmergencyDialogRun();}})
         .setNegativeButton("取消",null).show();
@@ -2833,16 +3413,16 @@ public class MainActivity extends Activity {
             }}).show();
     }
     private void adbPushSafe(InputStream in,String path,long len) throws Exception{
-        if(adb==null) throw new IOException("ADB 未连接");
+        if(adb==null) throw new IOException("调试通道 未连接");
         adb.push(in,path,len);
     }
     private String adbExecSafe(String cmd) throws Exception{
-        if(adb==null) throw new IOException("ADB 未连接");
+        if(adb==null) throw new IOException("调试通道 未连接");
         return adb.exec(cmd);
     }
     private void channelTestDialog(){
         new AlertDialog.Builder(this).setTitle("传输通道体检")
-        .setMessage(connStatusText()+"\n\n七条通道一次测完：ADB 会话、Shell、属性读取、包管理、文件读写、截屏、按键注入是否可用。未连接时开始体检会报各通道不通，先连接结果才准。")
+        .setMessage(connStatusText()+"\n\n七条通道一次测完：调试会话、Shell、属性读取、包管理、文件读写、截屏、按键注入是否可用。未连接时开始体检会报各通道不通，先连接结果才准。")
         .setPositiveButton("开始体检",new DialogInterface.OnClickListener(){
             public void onClick(DialogInterface d,int w){channelTest();}})
         .setNegativeButton("关闭",null).show();
@@ -2855,8 +3435,8 @@ public class MainActivity extends Activity {
             StringBuilder r=new StringBuilder();
             // 1 ADB shell
             try{ String o=adbExecSafe("echo __ok__; getprop ro.product.model");
-                r.append("1 ADB shell：").append(o.contains("__ok__")?"通":"异常 "+o.trim()).append("\n");
-            }catch(Exception e){ r.append("1 ADB shell：不通 ").append(e.getMessage()).append("\n"); }
+                r.append("1 调试终端：").append(o.contains("__ok__")?"通":"异常 "+o.trim()).append("\n");
+            }catch(Exception e){ r.append("1 调试终端：不通 ").append(e.getMessage()).append("\n"); }
             // 2 Telnet ports
             StringBuilder tp=new StringBuilder();
             for(int port:new int[]{23,3000,2323}){
@@ -2865,7 +3445,7 @@ public class MainActivity extends Activity {
                 catch(Exception ignored){ tp.append(port).append("关 "); }
                 finally{ try{s.close();}catch(Exception ignored){} }
             }
-            r.append("2 Telnet 端口：").append(tp).append("\n");
+            r.append("2 唤醒通道 端口：").append(tp).append("\n");
             // 3 HTTP pull
             try{
                 byte[] data="nettool-channel-test".getBytes("UTF-8");
@@ -2882,8 +3462,8 @@ public class MainActivity extends Activity {
             // 4 sync push
             try{ byte[] data="nettool-sync-test".getBytes("UTF-8");
                 adbPushSafe(new ByteArrayInputStream(data),"/data/local/tmp/nettool_sync.txt",data.length);
-                r.append("4 ADB sync 推送：通\n");
-            }catch(Exception e){ r.append("4 ADB sync 推送：不通 ").append(e.getMessage()).append("\n"); }
+                r.append("4 调试文件传输 推送：通\n");
+            }catch(Exception e){ r.append("4 调试文件传输 推送：不通 ").append(e.getMessage()).append("\n"); }
             // 5 base64 pull
             try{ String o=adbExecSafe("base64 /data/local/tmp/nettool_sync.txt 2>/dev/null");
                 r.append("5 base64 拉取：").append(o.replaceAll("[^A-Za-z0-9+/=]","").length()>0?"通":"不通").append("\n");
@@ -2962,7 +3542,7 @@ public class MainActivity extends Activity {
                 selVer[0]=idx; note.setText(card[idx][0]+" 说明\n"+card[idx][5]);
                 for(int j=0;j<vBtns.length;j++){
                     boolean on=j==idx-1;
-                    vBtns[j].setBackground(on?rounded(0xFFE8EEFF,16):rounded(GREY,16));
+                    vBtns[j].setBackground(on?rounded(0xFFE3EEFF,16):rounded(GREY,16));
                     vBtns[j].setTextColor(on?BLUE:TEXT);
                 }
             }});
@@ -2973,7 +3553,7 @@ public class MainActivity extends Activity {
         }
         c.addView(vRow,margins(new LinearLayout.LayoutParams(-1,-2),6,8));
         note.setText(card[1][0]+" 说明\n"+card[1][5]);
-        vBtns[0].setBackground(rounded(0xFFE8EEFF,16)); vBtns[0].setTextColor(BLUE);
+        vBtns[0].setBackground(rounded(0xFFE3EEFF,16)); vBtns[0].setTextColor(BLUE);
         for(int j=1;j<vBtns.length;j++)vBtns[j].setBackground(rounded(GREY,16));
         c.addView(note,margins(new LinearLayout.LayoutParams(-1,-2),0,10));
         TextView aLabel=tv("安装后",12,true); aLabel.setTextColor(MUTED); c.addView(aLabel);
@@ -2995,7 +3575,7 @@ public class MainActivity extends Activity {
         }
         aBtns[0].setBackground(rounded(CARD,14)); aBtns[0].setTextColor(BLUE);
         c.addView(aRow,margins(new LinearLayout.LayoutParams(-1,-2),6,6));
-        TextView aHint=tv("设为默认：装完自动设 HOME 并按主页键；开启守护：再加 NetTool 每 6 秒巡检拉回（守护版桌面自带守护可只选设默认）。",11,false);
+        TextView aHint=tv("设为默认：装完自动设 HOME 并按主页键；开启守护：再加 盒子管家 每 6 秒巡检拉回（守护版桌面自带守护可只选设默认）。",11,false);
         aHint.setTextColor(MUTED); c.addView(aHint,margins(new LinearLayout.LayoutParams(-1,-2),0,10));
         Button install=btn("下载并安装",new View.OnClickListener(){public void onClick(View v){
             String[] ver=card[selVer[0]];
@@ -3224,7 +3804,7 @@ public class MainActivity extends Activity {
                         prefs.edit().putString("guard_comp",guardComp).apply();
                         handler.post(new Runnable(){public void run(){
                             handler.removeCallbacks(guardTick); handler.post(guardTick);}});
-                        show.run("安装成功，已设为默认并开启桌面守护：每 6 秒检查拉回，手机保持 NetTool 打开并连接");
+                        show.run("安装成功，已设为默认并开启桌面守护：每 6 秒检查拉回，手机保持 盒子管家 打开并连接");
                     }
                     }
                 }
@@ -3234,7 +3814,7 @@ public class MainActivity extends Activity {
                     ||m.contains("reset")||m.contains("closed")||m.contains("EOF")
                     ||m.contains("not connected")||(adb!=null&&!adb.connected);
                 show.run("安装失败："+e+(linkDead
-                    ?"\n\nADB 好像断开了：先去连接页重连盒子，再回来点安装。下载好的包不用重下也可以在连接页装 APK。"
+                    ?"\n\n调试通道 好像断开了：先去连接页重连盒子，再回来点安装。下载好的包不用重下也可以在连接页装 APK。"
                     :"\n\n下载/安装进度和详细输出在连接页终端。"));
                 toast("桌面安装失败，看弹窗说明");
             }finally{
@@ -3323,6 +3903,7 @@ public class MainActivity extends Activity {
     }
     @Override public void onBackPressed(){
         if(subView!=null){ closeSub(); return; }
+        if(curPage>=4){ showPage(pageReturn); return; }
         super.onBackPressed();
     }
     private LinearLayout subCol(String title,String sub,String right,View.OnClickListener rightL){
@@ -3344,7 +3925,7 @@ public class MainActivity extends Activity {
         hr.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
         if(right!=null){
             TextView pill=tv(right,12,true); pill.setTextColor(BLUE); pill.setGravity(Gravity.CENTER);
-            pill.setBackground(rounded(0xFFE8EEFF,18)); pill.setPadding(dp(14),dp(8),dp(14),dp(8));
+            pill.setBackground(rounded(0xFFE3EEFF,18)); pill.setPadding(dp(14),dp(8),dp(14),dp(8));
             if(rightL!=null){ pill.setClickable(true); pill.setOnClickListener(rightL); }
             hr.addView(pill);
         }
@@ -3358,7 +3939,7 @@ public class MainActivity extends Activity {
         ScrollView sv=new ScrollView(this); sv.setBackgroundColor(BG); sv.addView(c); showSubNested(sv);
     }
     private TextView infoCard(String text,int bg,int fg){
-        TextView t=tv(text,13,false); t.setTextColor(fg); t.setLineSpacing(dp(3),1f);
+        TextView t=tv(text,13,false); t.setTextColor(adaptFg(fg)); t.setLineSpacing(dp(3),1f);
         t.setBackground(rounded(bg,22)); t.setPadding(dp(16),dp(14),dp(16),dp(14));
         return t;
     }
@@ -3368,7 +3949,7 @@ public class MainActivity extends Activity {
         for(int i=0;i<rows.length;i++){
             LinearLayout r=new LinearLayout(this); r.setOrientation(LinearLayout.HORIZONTAL);
             r.setGravity(Gravity.CENTER_VERTICAL); r.setPadding(0,dp(11),0,dp(11));
-            TextView dot=tv("●",8,false); dot.setTextColor(0xFFC6CEDD); r.addView(dot);
+            TextView dot=tv("●",8,false); dot.setTextColor(0xFFC4C9D1); r.addView(dot);
             TextView k=tv(rows[i][0],15,true); k.setPadding(dp(10),0,0,0);
             r.addView(k,new LinearLayout.LayoutParams(dp(120),-2));
             TextView v=tv(rows[i][1],14,false); v.setTextColor(MUTED);
@@ -3415,8 +3996,7 @@ public class MainActivity extends Activity {
         c.addView(infoCard("自定义直链：把任意桌面 APK 直链粘进来下载安装（不自动设默认，装完按主页键选）。只填你信任的来源。",CARD,MUTED),margins(new LinearLayout.LayoutParams(-1,-2),0,10));
         Button custom=bigBtn("自定义 APK 直链…",false,new View.OnClickListener(){
             public void onClick(View v){
-                final EditText urlEt=new EditText(MainActivity.this);
-                urlEt.setHint("https://…/xxx.apk"); urlEt.setSingleLine(true);
+                final EditText urlEt=edit("","https://…/xxx.apk");
                 new AlertDialog.Builder(MainActivity.this).setTitle("APK 直链").setView(urlEt)
                 .setPositiveButton("下载安装",new DialogInterface.OnClickListener(){
                     public void onClick(DialogInterface dd,int ww){
@@ -3437,12 +4017,12 @@ public class MainActivity extends Activity {
         TextView ic=tv(icTxt,halo||aerial?13:15,true);
         ic.setTextColor(Color.WHITE); ic.setGravity(Gravity.CENTER);
         GradientDrawable ig=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            halo?new int[]{0xFF0B1E4B,0xFF2F6BFF}:aerial?new int[]{0xFF12A594,0xFF4F7CFF}
-            :nm.contains("当贝")?new int[]{0xFFFF7A18,0xFFFFB020}
-            :nm.contains("沙发")?new int[]{0xFF7C4DFF,0xFFB388FF}
-            :nm.contains("Leanback")?new int[]{0xFF37474F,0xFF78909C}
-            :nm.contains("FLauncher")?new int[]{0xFF00897B,0xFF26A69A}
-                 :new int[]{0xFF8B5CF6,0xFF4F7CFF});
+            halo?new int[]{0xFF2F7CF6,0xFF2F7CF6}:aerial?new int[]{0xFF2FB457,0xFF34C3A5}
+            :nm.contains("当贝")?new int[]{0xFFFF8A2A,0xFFFFB020}
+            :nm.contains("沙发")?new int[]{0xFF7C5CFC,0xFFA78BFA}
+            :nm.contains("Leanback")?new int[]{0xFF4B5563,0xFF8E9299}
+            :nm.contains("FLauncher")?new int[]{0xFF2F7CF6,0xFF34C3A5}
+                 :new int[]{0xFF2F7CF6,0xFF34C3A5});
         ig.setCornerRadius(dp(20)); ic.setBackground(ig);
         hr.addView(ic,new LinearLayout.LayoutParams(dp(72),dp(72)));
         LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
@@ -3451,7 +4031,7 @@ public class MainActivity extends Activity {
         tr.setGravity(Gravity.CENTER_VERTICAL);
         tr.addView(tv(card[0][0],20,true));
         final TextView badge=tv("v"+card[1][0],11,true); badge.setTextColor(BLUE);
-        badge.setBackground(rounded(0xFFE8EEFF,14)); badge.setPadding(dp(10),dp(4),dp(10),dp(4));
+        badge.setBackground(rounded(0xFFE3EEFF,14)); badge.setPadding(dp(10),dp(4),dp(10),dp(4));
         LinearLayout.LayoutParams blp=new LinearLayout.LayoutParams(-2,-2); blp.setMargins(dp(10),0,0,0);
         tr.addView(badge,blp); tx.addView(tr);
         TextView desc=tv(card[0][1],13,false); desc.setTextColor(MUTED); desc.setLineSpacing(dp(2),1f);
@@ -3523,7 +4103,7 @@ public class MainActivity extends Activity {
     }
     private void paintVerChips(Button[] bs,int sel){
         for(int i=0;i<bs.length;i++){
-            GradientDrawable g=rounded(i==sel?0xFFF2F6FF:GREY,18);
+            GradientDrawable g=rounded(i==sel?0xFFEAF2FF:GREY,18);
             if(i==sel) g.setStroke(dp(2),BLUE);
             bs[i].setBackground(g); bs[i].setTextColor(i==sel?BLUE:TEXT);
         }
@@ -3545,12 +4125,12 @@ public class MainActivity extends Activity {
             isAdbConnected()?"已连接":"未连接",null);
         LinearLayout dark=new LinearLayout(this); dark.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable dg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            new int[]{0xFF101E4E,0xFF3B2FBF});
+            new int[]{0xFF2F7CF6,0xFF34C3A5});
         dg.setCornerRadius(dp(28)); dark.setBackground(dg); dark.setElevation(dp(2));
         dark.setPadding(dp(20),dp(20),dp(20),dp(20));
         LinearLayout hr=new LinearLayout(this); hr.setOrientation(LinearLayout.HORIZONTAL);
         hr.setGravity(Gravity.CENTER_VERTICAL);
-        final TextView ring=tv(guardOn?"●":"○",24,true); ring.setTextColor(0xFF9FB4FF);
+        final TextView ring=tv(guardOn?"●":"○",24,true); ring.setTextColor(0xFFA8C7FA);
         ring.setGravity(Gravity.CENTER); ring.setBackground(rounded(0x33FFFFFF,32));
         hr.addView(ring,new LinearLayout.LayoutParams(dp(64),dp(64)));
         LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
@@ -3558,12 +4138,12 @@ public class MainActivity extends Activity {
         final TextView title=tv(guardOn?"桌面守护运行中":"桌面守护未开启",22,true);
         title.setTextColor(Color.WHITE); title.setSingleLine(true); tx.addView(title);
         final TextView sub=tv(guardOn?"每 6 秒巡检一次，手机保持连接":"开启后每 6 秒巡检一次",13,false);
-        sub.setTextColor(0xFFB9C4F2); sub.setSingleLine(true); tx.addView(sub);
+        sub.setTextColor(0xFFC7D8F5); sub.setSingleLine(true); tx.addView(sub);
         hr.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
         dark.addView(hr);
         LinearLayout target=new LinearLayout(this); target.setOrientation(LinearLayout.VERTICAL);
         target.setBackground(rounded(0x33FFFFFF,20)); target.setPadding(dp(16),dp(13),dp(16),dp(13));
-        TextView tl=tv("守护目标",12,true); tl.setTextColor(0xFF9FB4FF); target.addView(tl);
+        TextView tl=tv("守护目标",12,true); tl.setTextColor(0xFFA8C7FA); target.addView(tl);
         final TextView tvTarget=tv(guardSelComp.length()>0?displayComp(guardSelComp):"尚未选择守护桌面",16,true);
         tvTarget.setTextColor(Color.WHITE); target.addView(tvTarget);
         dark.addView(target,margins(new LinearLayout.LayoutParams(-1,-2),18,0));
@@ -3580,7 +4160,7 @@ public class MainActivity extends Activity {
         if(!isAdbConnected()){
             TextView banner=tv("电视未连接 · 请先到连接页连接",15,true);
             banner.setTextColor(Color.WHITE); banner.setGravity(Gravity.CENTER);
-            banner.setBackground(rounded(0xFFC9C4E8,22)); banner.setPadding(dp(16),dp(18),dp(16),dp(18));
+            banner.setBackground(rounded(0xFFFFE1B8,22)); banner.setPadding(dp(16),dp(18),dp(16),dp(18));
             banner.setClickable(true); banner.setOnClickListener(go(1));
             c.addView(banner,margins(new LinearLayout.LayoutParams(-1,-2),14,0));
         }
@@ -3658,7 +4238,7 @@ public class MainActivity extends Activity {
                         hv[0].setText("检测失败，点刷新重试");
                         hv[2].setText("检测失败"); hv[3].setText("检测失败");
                         hv[4].setText("检测失败"); hv[5].setText("检测失败");
-                        append("[守护体检失败] "+er+"（ADB 可能断开/超时，先回连接页确认）\n");
+                        append("[守护体检失败] "+er+"（调试通道 可能断开/超时，先回连接页确认）\n");
                         return;
                     }
                     String home=pick(o,"HOME="),dns=pick(o,"DNS="),
@@ -3720,8 +4300,14 @@ public class MainActivity extends Activity {
             prog.addView(new ProgressBar(MainActivity.this));
             TextView pt=tv("读取已装桌面和名称…",14,false); pt.setPadding(dp(14),0,0,0);
             prog.addView(pt);
+            final boolean[] progCancelled={false};
             final AlertDialog progDlg=new AlertDialog.Builder(MainActivity.this)
-                .setTitle("选择守护桌面").setView(prog).setCancelable(false).create();
+                .setTitle("选择守护桌面").setView(prog).setCancelable(true).create();
+            progDlg.setOnCancelListener(new DialogInterface.OnCancelListener(){
+                public void onCancel(DialogInterface d){
+                    progCancelled[0]=true;
+                    sel.setEnabled(true); sel.setText("选择守护桌面");
+                }});
             progDlg.show();
             new Thread(new Runnable(){public void run(){
                 final List<String> comps=homeComponents();
@@ -3736,11 +4322,12 @@ public class MainActivity extends Activity {
                     if(!missing.isEmpty()) fetchAppLabels(missing);
                 }catch(Exception ignored){}
                 handler.post(new Runnable(){public void run(){
+                    if(progCancelled[0]) return; // 用户已取消，不再弹出列表
                     progDlg.dismiss();
                     sel.setEnabled(true); sel.setText("选择守护桌面");
                     if(comps.isEmpty()){
-                        toast("没读到桌面列表（盒子不支持查询或 ADB 超时），先装个桌面再试");
-                        append("[桌面守护] 没读到桌面列表，先装个桌面或回连接页确认 ADB\n");
+                        toast("没读到桌面列表（盒子不支持查询或 调试通道 超时），先装个桌面再试");
+                        append("[桌面守护] 没读到桌面列表，先装个桌面或回连接页确认 调试通道\n");
                         return;
                     }
                     LinearLayout box=new LinearLayout(MainActivity.this);
@@ -3762,7 +4349,7 @@ public class MainActivity extends Activity {
                         row.addView(rtx,new LinearLayout.LayoutParams(0,-2,1));
                         if(comp.equals(guardSelComp)){
                             TextView badge=tv(guardOn?"守护中":"当前目标",12,true);
-                            badge.setTextColor(BLUE); badge.setBackground(rounded(0xFFE8EEFF,14));
+                            badge.setTextColor(BLUE); badge.setBackground(rounded(0xFFE3EEFF,14));
                             badge.setPadding(dp(10),dp(5),dp(10),dp(5)); row.addView(badge);
                         }
                         row.setOnClickListener(new View.OnClickListener(){
@@ -3835,7 +4422,7 @@ public class MainActivity extends Activity {
         LinearLayout opBtns=new LinearLayout(this); opBtns.setOrientation(LinearLayout.HORIZONTAL);
         Button opOn=btn("应用系统优化",new View.OnClickListener(){
             public void onClick(View v){ sysOptimize(true); }});
-        opOn.setTextColor(BLUE); opOn.setBackground(rounded(0xFFE8EEFF,18));
+        opOn.setTextColor(BLUE); opOn.setBackground(rounded(0xFFE3EEFF,18));
         LinearLayout.LayoutParams olp=new LinearLayout.LayoutParams(0,dp(52),1);
         olp.setMargins(0,0,dp(10),0); opBtns.addView(opOn,olp);
         opBtns.addView(bigBtn("恢复系统默认",false,new View.OnClickListener(){
@@ -3843,7 +4430,7 @@ public class MainActivity extends Activity {
             new LinearLayout.LayoutParams(0,dp(52),1));
         opCard.addView(opBtns,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
         c.addView(opCard);
-        TextView note=tv("守护原理：先把目标桌面设为系统默认 HOME，再低频巡检（每 6 秒），电视被原厂桌面抢占或唤醒后仍停在旧桌面时自动把目标桌面切回前台。手机需保持 NetTool 打开并连着电视，盒子上不常驻。",12,false);
+        TextView note=tv("守护原理：先把目标桌面设为系统默认 HOME，再低频巡检（每 6 秒），电视被原厂桌面抢占或唤醒后仍停在旧桌面时自动把目标桌面切回前台。手机需保持 盒子管家 打开并连着电视，盒子上不常驻。",12,false);
         note.setTextColor(MUTED); note.setLineSpacing(dp(3),1f);
         c.addView(note,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
         showSubScroll(c);
@@ -3937,14 +4524,12 @@ public class MainActivity extends Activity {
         LinearLayout pick=new LinearLayout(this); pick.setOrientation(LinearLayout.HORIZONTAL);
         pick.setGravity(Gravity.CENTER_VERTICAL); pick.setBackground(gradBg());
         pick.setPadding(dp(18),dp(18),dp(18),dp(18)); pick.setClickable(true);
-        TextView pic=tv("⇩",22,true); pic.setTextColor(Color.WHITE); pic.setGravity(Gravity.CENTER);
-        pic.setBackground(rounded(0x33FFFFFF,18));
-        pick.addView(pic,new LinearLayout.LayoutParams(dp(56),dp(56)));
+        pick.addView(moduleIcon("install",0x33FFFFFF,Color.WHITE),new LinearLayout.LayoutParams(dp(56),dp(56)));
         LinearLayout ptx=new LinearLayout(this); ptx.setOrientation(LinearLayout.VERTICAL);
         ptx.setPadding(dp(14),0,0,0);
         TextView pt=tv("从手机存储选择 APK",18,true); pt.setTextColor(Color.WHITE); ptx.addView(pt);
         TextView ps=tv("任意安装包文件，选中即开始安装到电视",12,false);
-        ps.setTextColor(0xFFDCE4FF); ptx.addView(ps);
+        ps.setTextColor(0xFFF1E9FF); ptx.addView(ps);
         pick.addView(ptx,new LinearLayout.LayoutParams(0,-2,1));
         TextView parr=tv("›",26,false); parr.setTextColor(Color.WHITE); pick.addView(parr);
         pick.setOnClickListener(new View.OnClickListener(){public void onClick(View v){pickApk();}});
@@ -3985,7 +4570,7 @@ public class MainActivity extends Activity {
                 row.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
                 Button ins=btn("安装",new View.OnClickListener(){
                     public void onClick(View v){installLocalApp(ai);}});
-                primary(ins); ins.setBackground(rounded(0xFF6D5DF6,22));
+                primary(ins); ins.setBackground(rounded(0xFFF97316,22));
                 row.addView(ins,new LinearLayout.LayoutParams(dp(84),dp(46)));
                 LinearLayout wrap=new LinearLayout(MainActivity.this);
                 wrap.setOrientation(LinearLayout.VERTICAL); wrap.setPadding(0,dp(6),0,dp(6));
@@ -4067,11 +4652,9 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable(){public void run(){
                     body.removeAllViews();
                     if(cand.isEmpty()){
-                        TextView ic=tv("↩",34,true); ic.setTextColor(BLUE); ic.setGravity(Gravity.CENTER);
-                        ic.setBackground(rounded(0xFFE8EEFF,26));
                         LinearLayout icWrap=new LinearLayout(MainActivity.this);
                         icWrap.setGravity(Gravity.CENTER);
-                        icWrap.addView(ic,new LinearLayout.LayoutParams(dp(96),dp(96)));
+                        icWrap.addView(moduleIcon("restore",0xFFE3EEFF,BLUE),new LinearLayout.LayoutParams(dp(96),dp(96)));
                         body.addView(icWrap,margins(new LinearLayout.LayoutParams(-1,-2),70,0));
                         TextView t=tv("还没有精简过应用",19,true); t.setGravity(Gravity.CENTER);
                         body.addView(t,margins(new LinearLayout.LayoutParams(-1,-2),20,0));
@@ -4215,8 +4798,8 @@ public class MainActivity extends Activity {
             if(state[0]!=1){
                 String head,sub;
                 if(state[0]==0){ head="正在扫描…"; sub="读取电视预装应用和中文名，稍等几秒"; }
-                else if(state[0]==3){ head="未连接电视"; sub="先回连接页连上 ADB，再回来精简"; }
-                else { head="扫描失败"; sub=errMsg[0].length()>0?errMsg[0]:"确认 ADB 还连着，再重新扫描"; }
+                else if(state[0]==3){ head="未连接电视"; sub="先回连接页连上 调试通道，再回来精简"; }
+                else { head="扫描失败"; sub=errMsg[0].length()>0?errMsg[0]:"确认 调试通道 还连着，再重新扫描"; }
                 TextView h=tv(head,17,true);
                 h.setTextColor(state[0]==0?TEXT:RED); h.setGravity(Gravity.CENTER);
                 listBox.addView(h,margins(new LinearLayout.LayoutParams(-1,-2),70,0));
@@ -4265,7 +4848,7 @@ public class MainActivity extends Activity {
                 nm.setEllipsize(android.text.TextUtils.TruncateAt.END); tx.addView(nm);
                 TextView tag=tv(p+" · "+(cl==2?"锁定 · 系统核心/桌面":cl==1?"建议删 · 推广广告":"能删 · 会少个功能"),11,false);
                 tag.setSingleLine(true); tag.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                tag.setTextColor(cl==2?RED:cl==1?0xFFF59E0B:MUTED); tx.addView(tag);
+                tag.setTextColor(cl==2?RED:cl==1?0xFFFF8A2A:MUTED); tx.addView(tag);
                 row.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
                 if(cl!=2){ row.setClickable(true);
                     row.setOnClickListener(new View.OnClickListener(){
@@ -4444,8 +5027,8 @@ public class MainActivity extends Activity {
                 st.setTextColor(busy?BLUE:off?RED:MUTED);
                 act.setText(busy?"处理中…":off?"恢复自启":"禁止自启");
                 act.setEnabled(!busy);
-                if(off){act.setTextColor(BLUE);act.setBackground(rounded(0xFFE8EEFF,18));}
-                else{act.setTextColor(RED);act.setBackground(rounded(0xFFFDECEC,18));}
+                if(off){act.setTextColor(BLUE);act.setBackground(rounded(0xFFE3EEFF,18));}
+                else{act.setTextColor(RED);act.setBackground(rounded(0xFFFFE8E5,18));}
                 act.setOnClickListener(new View.OnClickListener(){
                     public void onClick(View v){
                         if(busyPkgs.contains(pkg))return;
@@ -4468,7 +5051,7 @@ public class MainActivity extends Activity {
                             public void run(String o){
                                 busyPkgs.remove(pkg);
                                 if("__NOCONN__".equals(o)||o.startsWith("__ERR__")){
-                                    toast("操作失败：ADB 未连接/超时，先回连接页确认");
+                                    toast("操作失败：调试通道 未连接/超时，先回连接页确认");
                                     append("[自启管理失败] "+pkg+" "+o+"\n");
                                     notifyDataSetChanged(); return;
                                 }
@@ -4497,7 +5080,7 @@ public class MainActivity extends Activity {
             updateCount[0].run();
             if(!isAdbConnected()){
                 pkgs.clear(); compsByPkg.clear(); adapter.notifyDataSetChanged();
-                status.setText("读取自启状态失败：未连接设备（连上 ADB 后点「包含系统应用」或重进本页）");
+                status.setText("读取自启状态失败：未连接设备（连上 调试通道 后点「包含系统应用」或重进本页）");
                 status.setTextColor(RED);
                 return;
             }
@@ -4563,7 +5146,7 @@ public class MainActivity extends Activity {
                         if(gen!=loadGen[0])return;
                         sysChip.setEnabled(true);
                         status.setTextColor(RED);
-                        status.setText("读取失败：ADB 超时/断开，先回连接页确认再重进本页");
+                        status.setText("读取失败：调试通道 超时/断开，先回连接页确认再重进本页");
                     }});
                     append("[自启管理失败] "+e+"\n");
                 }
@@ -4582,10 +5165,10 @@ public class MainActivity extends Activity {
     private void emergencyPage(){
         final LinearLayout c=subCol("桌面应急",null,null,null);
         LinearLayout warn=new LinearLayout(this); warn.setOrientation(LinearLayout.VERTICAL);
-        warn.setBackground(rounded(0xFFFDECEC,24)); warn.setPadding(dp(18),dp(16),dp(18),dp(16));
+        warn.setBackground(rounded(0xFFFFE8E5,24)); warn.setPadding(dp(18),dp(16),dp(18),dp(16));
         TextView wt=tv("高风险操作 · 只在桌面坏了的时候用",16,true); wt.setTextColor(RED); warn.addView(wt);
         TextView wb=tv("停用原厂桌面之前，请确认电视上已经装好第三方桌面，否则可能黑屏。真黑屏了也别慌：重新打开本应用点「一键还原桌面」即可恢复；或者用 U 盘在电视上装个桌面也能救回。",14,false);
-        wb.setTextColor(0xFF9B3A3E); wb.setLineSpacing(dp(3),1f);
+        wb.setTextColor(adaptFg(0xFFB3261E)); wb.setLineSpacing(dp(3),1f);
         warn.addView(wb,margins(new LinearLayout.LayoutParams(-1,-2),8,0));
         c.addView(warn);
         final LinearLayout body=new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);
@@ -4597,12 +5180,12 @@ public class MainActivity extends Activity {
             LinearLayout hr=new LinearLayout(MainActivity.this); hr.setOrientation(LinearLayout.HORIZONTAL);
             hr.setGravity(Gravity.CENTER_VERTICAL);
             hr.addView(tv("当前默认桌面",17,true),new LinearLayout.LayoutParams(0,-2,1));
-            final TextView third=tv("第三方桌面：读取中",12,true); third.setTextColor(0xFFF59E0B);
+            final TextView third=tv("第三方桌面：读取中",12,true); third.setTextColor(0xFFFF8A2A);
             hr.addView(third); card.addView(hr);
             final TextView curTv=tv(isAdbConnected()?"读取中…":"未识别到（可能没连上电视）",17,true);
             card.addView(curTv,margins(new LinearLayout.LayoutParams(-1,-2),12,0));
             TextView advice=tv("建议先装好第三方桌面并设为默认，装好再停用原厂桌面更稳。",13,true);
-            advice.setTextColor(0xFFF59E0B); advice.setLineSpacing(dp(3),1f);
+            advice.setTextColor(0xFFFF8A2A); advice.setLineSpacing(dp(3),1f);
             card.addView(advice,margins(new LinearLayout.LayoutParams(-1,-2),10,0));
             final List<String> comps=new ArrayList<String>();
             final String[] cur={""};
@@ -4636,7 +5219,7 @@ public class MainActivity extends Activity {
                         }})
                     .setNegativeButton("取消",null).show();
                 }});
-            disableBtn.setBackground(rounded(0xFF9DB9F5,20));
+            disableBtn.setBackground(rounded(0xFFB9C6D6,20));
             card.addView(disableBtn,margins(new LinearLayout.LayoutParams(-1,dp(56)),16,0));
             String dis=prefs.getString("disabled_home","").trim();
             Button restoreBtn=bigBtn(dis.length()>0?"一键还原桌面":"一键还原桌面（暂无可还原）",true,
@@ -4657,7 +5240,7 @@ public class MainActivity extends Activity {
                         load[0].run();
                     }});
                 }});
-            restoreBtn.setBackground(rounded(0xFF9DB9F5,20));
+            restoreBtn.setBackground(rounded(0xFFB9C6D6,20));
             card.addView(restoreBtn,margins(new LinearLayout.LayoutParams(-1,dp(56)),12,0));
             body.addView(card);
             LinearLayout disCard=whiteCard();
@@ -4701,11 +5284,11 @@ public class MainActivity extends Activity {
         final LinearLayout c=subCol("传输通道体检",null,null,null);
         LinearLayout head=whiteCard();
         head.addView(tv("七条通道一次测完",22,true));
-        TextView sub=tv("检查 ADB 会话、Shell、包管理、文件读写、截屏、按键注入是否可用",13,false);
+        TextView sub=tv("检查 调试会话、Shell、包管理、文件读写、截屏、按键注入是否可用",13,false);
         sub.setTextColor(MUTED); sub.setLineSpacing(dp(3),1f);
         head.addView(sub,margins(new LinearLayout.LayoutParams(-1,-2),8,0));
         final String[][] channels={
-            {"ADB 会话","手机和电视的调试连接是否在线"},
+            {"调试会话","手机和电视的调试连接是否在线"},
             {"Shell 通道","在电视上执行命令，一切功能的基础"},
             {"属性读取","读取电视型号与 Android 版本"},
             {"包管理通道","列出电视上已安装的应用"},
@@ -4723,7 +5306,7 @@ public class MainActivity extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBackground(rounded(CARD,24)); row.setElevation(dp(1));
             row.setPadding(dp(18),dp(16),dp(18),dp(16));
-            TextView dot=tv("●",14,false); dot.setTextColor(0xFFC6CEDD); dot.setGravity(Gravity.CENTER);
+            TextView dot=tv("●",14,false); dot.setTextColor(0xFFC4C9D1); dot.setGravity(Gravity.CENTER);
             dot.setBackground(rounded(GREY,24));
             dots[i]=dot; row.addView(dot,new LinearLayout.LayoutParams(dp(48),dp(48)));
             LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
@@ -4738,11 +5321,11 @@ public class MainActivity extends Activity {
         c.addView(report,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
         start.setOnClickListener(new View.OnClickListener(){public void onClick(View v){
             start.setEnabled(false); start.setText("体检中…");
-            for(int i=0;i<7;i++){dots[i].setTextColor(0xFFF59E0B);states[i].setText(channels[i][1]+" · 测试中…");}
+            for(int i=0;i<7;i++){dots[i].setTextColor(0xFFFF8A2A);states[i].setText(channels[i][1]+" · 测试中…");}
             new Thread(new Runnable(){public void run(){
                 final String[] results=new String[7];
                 final boolean[] oks=new boolean[7];
-                try{ oks[0]=isAdbConnected(); results[0]=oks[0]?"在线":"未连接，先去连接页连 ADB";
+                try{ oks[0]=isAdbConnected(); results[0]=oks[0]?"在线":"未连接，先去连接页连 调试通道";
                 }catch(Exception e){results[0]=""+e;}
                 try{ String o=adbExecSafe("echo __ok__"); oks[1]=o.contains("__ok__");
                     results[1]=oks[1]?"命令可执行":"异常 "+o.trim();
@@ -4806,54 +5389,84 @@ public class MainActivity extends Activity {
             }
         }}).start();
     }
+    private GradientDrawable remoteBg(int color,int radiusDp,int strokeColor){
+        GradientDrawable g=new GradientDrawable(); g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        if(strokeColor!=0) g.setStroke(dp(1),strokeColor);
+        return g;
+    }
     private Button remoteKey(String label,final int code){
         Button b=btn(label,new View.OnClickListener(){public void onClick(View v){
-            if(!isAdbConnected()){toast("未连接电视");return;}
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+            if(!isAdbConnected()){toast("未连接电视，先去连接页连调试通道");return;}
             shellAsync("input keyevent "+code,label);}});
-        b.setTextColor(Color.WHITE); b.setBackground(rounded(0xFF232B4D,20));
+        b.setTextColor(Color.WHITE);
+        android.graphics.drawable.StateListDrawable st=new android.graphics.drawable.StateListDrawable();
+        st.addState(new int[]{android.R.attr.state_pressed},remoteBg(0xFF4A5058,20,0xFF5B636E));
+        st.addState(new int[]{},remoteBg(0xFF33373E,20,0xFF454B54));
+        b.setBackground(st);
         b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,14);
         return b;
+    }
+    private LinearLayout remoteRow(Button[] btns,int heightDp){
+        LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
+        for(int i=0;i<btns.length;i++){
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(heightDp),1);
+            if(i>0)lp.setMargins(dp(10),0,0,0);
+            row.addView(btns[i],lp);
+        }
+        return row;
     }
     private void remotePage(){
         LinearLayout c=new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{0xFF141B3D,0xFF0D1229});
+            new int[]{0xFF23262B,0xFF1A1C20});
         c.setBackground(bg); c.setPadding(dp(18),dp(14),dp(18),dp(24));
         LinearLayout hr=new LinearLayout(this); hr.setOrientation(LinearLayout.HORIZONTAL);
         hr.setGravity(Gravity.CENTER_VERTICAL);
         Button back=btn("‹",new View.OnClickListener(){public void onClick(View v){closeSub();}});
         back.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,26);
-        back.setTextColor(Color.WHITE); back.setBackground(rounded(0xFF232B4D,24));
+        back.setTextColor(Color.WHITE); back.setBackground(rounded(0xFF3A3F47,24));
         hr.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));
         LinearLayout tx=new LinearLayout(this); tx.setOrientation(LinearLayout.VERTICAL);
         tx.setPadding(dp(14),0,0,0);
         TextView t=tv("虚拟遥控器",22,true); t.setTextColor(Color.WHITE); tx.addView(t);
-        TextView st=tv(isAdbConnected()?"已连接电视":"未连接电视 · 先去连接页连 ADB",12,false);
-        st.setTextColor(0xFF9FB4FF); tx.addView(st);
+        TextView st=tv(isAdbConnected()?"已连接电视":"未连接电视 · 先去连接页连 调试通道",12,false);
+        st.setTextColor(0xFFA8C7FA); tx.addView(st);
         hr.addView(tx,new LinearLayout.LayoutParams(0,-2,1));
         c.addView(hr,margins(new LinearLayout.LayoutParams(-1,-2),0,14));
         // screen area (screenshot refresh instead of mirroring)
         FrameLayout screen=new FrameLayout(this);
-        screen.setBackground(rounded(0xFF05070F,24));
+        screen.setBackground(rounded(0xFF14161A,24));
         final ImageView iv=new ImageView(this); iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         screen.addView(iv,new FrameLayout.LayoutParams(-1,-1));
         final TextView hint=tv("电视画面 · 点右下刷新",12,false);
-        hint.setTextColor(0xFF9FB4FF); hint.setGravity(Gravity.CENTER);
+        hint.setTextColor(0xFFA8C7FA); hint.setGravity(Gravity.CENTER);
         hint.setPadding(dp(12),dp(8),dp(12),dp(8));
         FrameLayout.LayoutParams hlp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         hlp.setMargins(0,0,0,dp(8)); screen.addView(hint,hlp);
         Button refresh=btn("↻ 刷新画面",new View.OnClickListener(){
             public void onClick(View v){fetchScreenshot(iv,hint,null);}});
-        refresh.setTextColor(Color.WHITE); refresh.setBackground(rounded(0xCC2F6BFF,18));
+        refresh.setTextColor(Color.WHITE); refresh.setBackground(rounded(0xCC0E6B5C,18));
         FrameLayout.LayoutParams rlp=new FrameLayout.LayoutParams(-2,dp(40),Gravity.BOTTOM|Gravity.END);
         rlp.setMargins(0,0,dp(10),dp(10)); screen.addView(refresh,rlp);
         c.addView(screen,new LinearLayout.LayoutParams(-1,dp(210)));
+        // remote body (dark handset shell, same in light/dark mode)
+        LinearLayout body=new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bodyBg=new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0xFF2E3238,0xFF1E2126});
+        bodyBg.setCornerRadius(dp(40)); bodyBg.setStroke(dp(1),0xFF454B54);
+        body.setBackground(bodyBg); body.setElevation(dp(6));
+        body.setPadding(dp(18),dp(16),dp(18),dp(20));
+        TextView brand=tv("盒子管家 · REMOTE",11,true);
+        brand.setTextColor(0xFF8B939E); brand.setGravity(Gravity.CENTER);
+        brand.setLetterSpacing(0.18f); body.addView(brand);
         // tabs
         final LinearLayout keyBox=new LinearLayout(this); keyBox.setOrientation(LinearLayout.VERTICAL);
         final LinearLayout touchBox=new LinearLayout(this); touchBox.setOrientation(LinearLayout.VERTICAL);
         touchBox.setVisibility(View.GONE);
         LinearLayout tabs=new LinearLayout(this); tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setBackground(rounded(0xFF232B4D,20)); tabs.setPadding(dp(5),dp(5),dp(5),dp(5));
+        tabs.setBackground(rounded(0xFF3A3F47,20)); tabs.setPadding(dp(5),dp(5),dp(5),dp(5));
         final Button[] tabBtns=new Button[2];
         String[] tabNames={"按键遥控","触摸遥控"};
         for(int i=0;i<2;i++){
@@ -4862,71 +5475,118 @@ public class MainActivity extends Activity {
                 keyBox.setVisibility(idx==0?View.VISIBLE:View.GONE);
                 touchBox.setVisibility(idx==1?View.VISIBLE:View.GONE);
                 for(int j=0;j<2;j++){
-                    tabBtns[j].setBackground(rounded(j==idx?BLUE:0xFF232B4D,16));
-                    tabBtns[j].setTextColor(j==idx?Color.WHITE:0xFF9FB4FF);
+                    tabBtns[j].setBackground(rounded(j==idx?BLUE:0xFF3A3F47,16));
+                    tabBtns[j].setTextColor(j==idx?Color.WHITE:0xFFA8C7FA);
                 }
             }});
             tabs.addView(tabBtns[i],new LinearLayout.LayoutParams(0,dp(46),1));
         }
         tabBtns[0].setBackground(rounded(BLUE,16)); tabBtns[0].setTextColor(Color.WHITE);
-        tabBtns[1].setBackground(rounded(0xFF232B4D,16)); tabBtns[1].setTextColor(0xFF9FB4FF);
-        c.addView(tabs,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
-        // power row
-        LinearLayout power=new LinearLayout(this); power.setOrientation(LinearLayout.HORIZONTAL);
-        String[][] pw={{"唤醒","224"},{"电源","26"},{"休眠","223"}};
+        tabBtns[1].setBackground(rounded(0xFF3A3F47,16)); tabBtns[1].setTextColor(0xFFA8C7FA);
+        body.addView(tabs,margins(new LinearLayout.LayoutParams(-1,-2),12,0));
+        // top row: red power + wake/sleep/source, like a real handset
+        LinearLayout topRow=new LinearLayout(this); topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button powerBtn=remoteKey("电源",26);
+        powerBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,15);
+        powerBtn.setContentDescription("电源");
+        android.graphics.drawable.StateListDrawable pst=new android.graphics.drawable.StateListDrawable();
+        pst.addState(new int[]{android.R.attr.state_pressed},remoteBg(0xFFC62828,28,0xFFE57373));
+        pst.addState(new int[]{},remoteBg(0xFFB3261E,28,0xFFD32F2F));
+        powerBtn.setBackground(pst);
+        topRow.addView(powerBtn,new LinearLayout.LayoutParams(dp(56),dp(56)));
+        String[][] pw={{"唤醒","224"},{"休眠","223"},{"信源","178"}};
         for(int i=0;i<pw.length;i++){
             Button b=remoteKey(pw[i][0],Integer.parseInt(pw[i][1]));
-            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(52),1);
-            if(i>0)lp.setMargins(dp(10),0,0,0);
-            power.addView(b,lp);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(48),1);
+            lp.setMargins(dp(10),0,0,0); topRow.addView(b,lp);
         }
-        keyBox.addView(power,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
-        // dpad
+        keyBox.addView(topRow,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
+        // back / home / menu
+        Button homeBtn=remoteKey("主页",3);
+        homeBtn.setBackground(remoteBg(BLUE,20,0xFF5AA2FF));
+        keyBox.addView(remoteRow(new Button[]{remoteKey("返回",4),homeBtn,remoteKey("菜单",82)},52),
+            margins(new LinearLayout.LayoutParams(-1,-2),12,0));
+        // circular dpad with centre OK
         FrameLayout dpad=new FrameLayout(this);
-        TextView disc=tv("",14,false); disc.setBackground(rounded(0xFF1B2347,140));
-        FrameLayout.LayoutParams dlp=new FrameLayout.LayoutParams(dp(280),dp(280),Gravity.CENTER);
+        TextView disc=tv("",14,false); disc.setBackground(remoteBg(0xFF262A30,140,0xFF454B54));
+        FrameLayout.LayoutParams dlp=new FrameLayout.LayoutParams(dp(272),dp(272),Gravity.CENTER);
         dpad.addView(disc,dlp);
-        Button ok=remoteKey("OK",23); ok.setBackground(rounded(BLUE,48));
-        ok.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,20);
+        Button ok=remoteKey("确定",23);
+        ok.setBackground(remoteBg(BLUE,48,0xFF5AA2FF));
+        ok.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,18);
         FrameLayout.LayoutParams okLp=new FrameLayout.LayoutParams(dp(96),dp(96),Gravity.CENTER);
         dpad.addView(ok,okLp);
-        Object[][] dirs={{"▲",19,Gravity.TOP|Gravity.CENTER_HORIZONTAL,0,18},
-            {"▼",20,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL,0,-18},
-            {"◀",21,Gravity.START|Gravity.CENTER_VERTICAL,18,0},
-            {"▶",22,Gravity.END|Gravity.CENTER_VERTICAL,-18,0}};
+        Object[][] dirs={{"▲",19,Gravity.TOP|Gravity.CENTER_HORIZONTAL,0,14},
+            {"▼",20,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL,0,-14},
+            {"◀",21,Gravity.START|Gravity.CENTER_VERTICAL,14,0},
+            {"▶",22,Gravity.END|Gravity.CENTER_VERTICAL,-14,0}};
         for(Object[] d:dirs){
             Button b=remoteKey((String)d[0],(Integer)d[1]);
-            b.setBackground(rounded(Color.TRANSPARENT,30));
+            b.setBackground(remoteBg(Color.TRANSPARENT,36,0));
             b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,22);
             FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(dp(72),dp(72),(Integer)d[2]);
             lp.setMargins(dp((Integer)d[3]),dp((Integer)d[4]),dp(-(Integer)d[3]),dp(-(Integer)d[4]));
             dpad.addView(b,lp);
         }
-        keyBox.addView(dpad,margins(new LinearLayout.LayoutParams(-1,dp(300)),10,0));
-        String[][] rows={
-            {"返回:4","主页:3","菜单:82"},
-            {"音量-:25","静音:164","音量+:24"},
-            {"快退:89","播放/暂停:85","快进:90"},
-            {"频道-:167","设置:176","频道+:166"}};
-        for(String[] r:rows){
-            LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
-            for(int i=0;i<r.length;i++){
-                String[] kv=r[i].split(":");
-                Button b=remoteKey(kv[0],Integer.parseInt(kv[1]));
-                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(54),1);
-                if(i>0)lp.setMargins(dp(10),0,0,0);
-                row.addView(b,lp);
+        keyBox.addView(dpad,margins(new LinearLayout.LayoutParams(-1,dp(292)),12,0));
+        // volume / channel rockers with mute+settings in the middle
+        LinearLayout rockers=new LinearLayout(this); rockers.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] rockerDefs={{"音量","音量+","24","音量-","25"},{"频道","频道+","166","频道-","167"}};
+        for(int r=0;r<2;r++){
+            LinearLayout rocker=new LinearLayout(this); rocker.setOrientation(LinearLayout.VERTICAL);
+            rocker.setBackground(remoteBg(0xFF262A30,28,0xFF454B54));
+            rocker.setPadding(dp(6),dp(6),dp(6),dp(6));
+            Button up=remoteKey("+",Integer.parseInt(rockerDefs[r][2]));
+            up.setContentDescription(rockerDefs[r][1]);
+            up.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,20);
+            rocker.addView(up,new LinearLayout.LayoutParams(-1,dp(52)));
+            TextView lab=tv(rockerDefs[r][0],12,true); lab.setTextColor(0xFFB9C0CC);
+            lab.setGravity(Gravity.CENTER); lab.setPadding(0,dp(4),0,dp(4));
+            rocker.addView(lab);
+            Button dn=remoteKey("−",Integer.parseInt(rockerDefs[r][4]));
+            dn.setContentDescription(rockerDefs[r][3]);
+            dn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,20);
+            rocker.addView(dn,new LinearLayout.LayoutParams(-1,dp(52)));
+            LinearLayout.LayoutParams rlp2=new LinearLayout.LayoutParams(0,-2,1);
+            if(r>0)rlp2.setMargins(dp(12),0,0,0);
+            if(r==1){
+                LinearLayout mid=new LinearLayout(this); mid.setOrientation(LinearLayout.VERTICAL);
+                mid.addView(remoteKey("静音",164),new LinearLayout.LayoutParams(-1,dp(64)));
+                Button setBtn=remoteKey("设置",176);
+                LinearLayout.LayoutParams slp2=new LinearLayout.LayoutParams(-1,dp(64));
+                slp2.setMargins(0,dp(12),0,0); mid.addView(setBtn,slp2);
+                LinearLayout.LayoutParams mlp=new LinearLayout.LayoutParams(0,-2,1);
+                mlp.setMargins(dp(12),0,0,0); rockers.addView(mid,mlp);
             }
-            keyBox.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),10,0));
+            rockers.addView(rocker,rlp2);
         }
-        c.addView(keyBox);
+        keyBox.addView(rockers,margins(new LinearLayout.LayoutParams(-1,-2),12,0));
+        // playback row
+        keyBox.addView(remoteRow(new Button[]{remoteKey("快退",89),remoteKey("播放/暂停",85),remoteKey("快进",90)},52),
+            margins(new LinearLayout.LayoutParams(-1,-2),12,0));
+        // numeric keypad
+        TextView numLab=tv("数字键",12,true); numLab.setTextColor(0xFF8B939E);
+        numLab.setGravity(Gravity.CENTER);
+        keyBox.addView(numLab,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
+        String[][] nums={{"1","8"},{"2","9"},{"3","10"},{"4","11"},{"5","12"},{"6","13"},
+            {"7","14"},{"8","15"},{"9","16"},{"删除","67"},{"0","7"},{".","56"}};
+        for(int r=0;r<4;r++){
+            Button[] rowBtns=new Button[3];
+            for(int i=0;i<3;i++){
+                rowBtns[i]=remoteKey(nums[r*3+i][0],Integer.parseInt(nums[r*3+i][1]));
+                rowBtns[i].setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP,18);
+            }
+            keyBox.addView(remoteRow(rowBtns,52),margins(new LinearLayout.LayoutParams(-1,-2),10,0));
+        }
+        body.addView(keyBox);
         // touch pad
         TextView touchHint=tv("在下面区域滑动 = 电视上滑动，轻点 = 点击对应位置",13,false);
-        touchHint.setTextColor(0xFF9FB4FF); touchHint.setGravity(Gravity.CENTER);
+        touchHint.setTextColor(0xFFA8C7FA); touchHint.setGravity(Gravity.CENTER);
         touchBox.addView(touchHint,margins(new LinearLayout.LayoutParams(-1,-2),16,0));
         final TextView pad=tv("触 摸 区",20,true);
-        pad.setTextColor(0xFF5E6FA8); pad.setGravity(Gravity.CENTER);
-        pad.setBackground(rounded(0xFF1B2347,28));
+        pad.setTextColor(0xFF9AA3AF); pad.setGravity(Gravity.CENTER);
+        pad.setBackground(rounded(0xFF2B2F36,28));
         final float[] down=new float[2]; final long[] downT={0};
         pad.setOnTouchListener(new View.OnTouchListener(){
             public boolean onTouch(View v,MotionEvent e){
@@ -4935,7 +5595,7 @@ public class MainActivity extends Activity {
                     return true;
                 }
                 if(e.getAction()==MotionEvent.ACTION_UP){
-                    if(!isAdbConnected()){toast("未连接电视");return true;}
+                    if(!isAdbConnected()){toast("未连接电视，先去连接页连调试通道");return true;}
                     float sx=tvW/(float)Math.max(1,v.getWidth());
                     float sy=tvH/(float)Math.max(1,v.getHeight());
                     int x1=(int)(down[0]*sx),y1=(int)(down[1]*sy);
@@ -4959,7 +5619,8 @@ public class MainActivity extends Activity {
             tRow.addView(b,lp);
         }
         touchBox.addView(tRow,margins(new LinearLayout.LayoutParams(-1,-2),12,0));
-        c.addView(touchBox);
+        body.addView(touchBox);
+        c.addView(body,margins(new LinearLayout.LayoutParams(-1,-2),14,0));
         ScrollView sv=new ScrollView(this); sv.setBackground(bg); sv.addView(c); showSub(sv);
         fetchScreenshot(iv,hint,null);
     }
@@ -4969,11 +5630,11 @@ public class MainActivity extends Activity {
         final LinearLayout c=subCol("设备截图","SCREENSHOT · 电视画面",null,null);
         LinearLayout card=whiteCard();
         FrameLayout frame=new FrameLayout(this);
-        frame.setBackground(rounded(0xFF05070F,22));
+        frame.setBackground(rounded(0xFF14161A,22));
         final ImageView iv=new ImageView(this); iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         frame.addView(iv,new FrameLayout.LayoutParams(-1,-1));
         final TextView hint=tv("点「刷新截图」截取电视当前画面",13,false);
-        hint.setTextColor(0xFF9FB4FF); hint.setGravity(Gravity.CENTER);
+        hint.setTextColor(0xFFA8C7FA); hint.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams hlp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
         hlp.setMargins(dp(10),0,dp(10),dp(10)); frame.addView(hint,hlp);
         card.addView(frame,new LinearLayout.LayoutParams(-1,dp(300)));
@@ -4985,7 +5646,7 @@ public class MainActivity extends Activity {
         Button save=bigBtn("保存到相册",false,new View.OnClickListener(){
             public void onClick(View v){
                 if(holder[0]==null){toast("先刷新截图");return;}
-                toast(saveScreenshot(holder[0])?"已保存到相册 Pictures/NetTool":"保存失败，看连接页终端");
+                toast(saveScreenshot(holder[0])?"已保存到相册 Pictures/盒子管家":"保存失败，看连接页终端");
             }});
         LinearLayout.LayoutParams slp=new LinearLayout.LayoutParams(0,dp(52),1);
         slp.setMargins(0,0,dp(10),0); row.addView(save,slp);
@@ -5005,7 +5666,7 @@ public class MainActivity extends Activity {
             }}),new LinearLayout.LayoutParams(0,dp(52),1));
         card.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),12,0));
         c.addView(card);
-        c.addView(infoCard("截图经 ADB screencap 抓取，排查问题时截一张发出去最方便。部分盒子播放 DRM/加密视频时画面可能为黑屏，属正常现象。",CARD,MUTED),
+        c.addView(infoCard("截图经 调试截图 抓取，排查问题时截一张发出去最方便。部分盒子播放 DRM/加密视频时画面可能为黑屏，属正常现象。",CARD,MUTED),
             margins(new LinearLayout.LayoutParams(-1,-2),14,0));
         showSubScroll(c);
         fetchScreenshot(iv,hint,holder);
@@ -5016,7 +5677,7 @@ public class MainActivity extends Activity {
     // 标「未验证/网友反馈」的机型差异大，以电视实际菜单为准。
     private static final String[][] ADB_BRANDS={
         {"先试通用法","安卓电视/盒子通用",
-         "方法一 · 连点版本号（先试这个）\n设置 → 关于本机/关于电视 → 光标停在「版本号 / 产品型号 / 内部版本号」上，连按确认键 7 次（5–10 次），提示已进入开发者模式 → 返回设置 → 开发者选项 → 打开「USB 调试 / ADB 调试」，有「网络调试」的一并打开。\n\n方法二 · 只有无线调试（安卓 11+ 新机型）\n开发者选项里只有「无线调试」没有 USB/网络调试时：打开无线调试 → 使用配对码配对设备，记下屏幕上的 IP:端口和 6 位配对码。NetTool 目前走 5555 直连，这类电视需先在电脑配对后执行 adb tcpip 5555，或改用 U 盘装应用。\n\n打开后怎么连\n电视和手机连同一局域网（访客 Wi-Fi 会隔离，别用）→ 设置 → 网络记下电视 IP → 回 NetTool 连接页填 IP、端口 5555。第一次连接电视弹「允许 USB 调试」，勾始终允许再点允许。"},
+         "方法一 · 连点版本号（先试这个）\n设置 → 关于本机/关于电视 → 光标停在「版本号 / 产品型号 / 内部版本号」上，连按确认键 7 次（5–10 次），提示已进入开发者模式 → 返回设置 → 开发者选项 → 打开「USB 调试 / ADB 调试」，有「网络调试」的一并打开。\n\n方法二 · 只有无线调试（安卓 11+ 新机型）\n开发者选项里只有「无线调试」没有 USB/网络调试时：打开无线调试 → 使用配对码配对设备，记下屏幕上的 IP:端口和 6 位配对码。盒子管家 目前走 5555 直连，这类电视需先在电脑配对后执行 adb tcpip 5555，或改用 U 盘装应用。\n\n打开后怎么连\n电视和手机连同一局域网（访客 Wi-Fi 会隔离，别用）→ 设置 → 网络记下电视 IP → 回 盒子管家 连接页填 IP、端口 5555。第一次连接电视弹「允许 USB 调试」，勾始终允许再点允许。"},
         {"TCL / 雷鸟","TCL · 雷鸟 · FFalcon",
          "方法一 · 本机信息按键（最常用）\n设置 → 关于 → 本机信息，在此页用遥控器依次按「上、下、左、右」（间隔别超 1 秒），底部出现「更多」→ 打开 ADB 开关。\n\n方法二 · 通用法\n设置 → 系统 → 关于本机，连点版本号 7 次 → 开发者选项 → 打开 USB/ADB 调试、网络 ADB。\n\n方法三 · 老机型工厂菜单（有数字键，未验证）\n信源 → 模拟接收 → 菜单 → 显示 → 专业设定 → 光标移到「对比度」→ 快输 1950 进工厂菜单 → Other → ADB 打开。MT25/MT36/MS801/MS901 等老系列：音量减到 0 → 菜单光标移至对比度 → 2 秒内按 9735。\n\n注意\n部分 TCL 固件装应用有签名白名单，ADB 连得上但装 APK 失败，改走当贝市场/多屏互动推送。工厂菜单只改 ADB 一项。"},
         {"海信 / VIDDA","海信 · VIDDA · VIDAA",
@@ -5040,11 +5701,11 @@ public class MainActivity extends Activity {
         {"乐视","乐视超级电视",
          "方法一 · 信号源 + 2580（最常用）\n按信号源键 → 输入 2580 进工程界面 → 其他选项 → 拉到底 → ADB 调试打开 → 重启电视。\n\n方法二 · 信号源 + 147（网友反馈，未验证）\n按信号源键 → 输入 147 进工程/调试界面找 ADB 开关。\n\n方法三 · 通用法\n设置 → 关于 → 版本号连点 7 次 → 开发者选项 → 打开 ADB 调试。\n\n注意\n老款乐视有教程称不开放 ADB，试不出来改 U 盘在文件管理里装。"},
         {"索尼","Sony BRAVIA · 安卓/Google TV",
-         "方法一 · 连点内部版本号（最常用）\n设置 → 设备偏好设置 → 关于 → 光标停在「内部版本号/Build」连按确认键 7 次（别点安卓版本）→ 返回出现开发者选项 → 打开「USB 调试/ADB 调试/网络调试」。老系统再到安全和限制打开未知来源。\n\n方法二 · Google TV 新机型\n设置 → 系统 → 关于 → 「Android TV OS 版本」连点 7 次 → 开发者选项开调试。安卓 11+ 只有无线调试的：开无线调试 → 配对码配对，需先电脑配对再 adb tcpip 5555，NetTool 才能直连。\n\n方法三 · 工程模式（老机型，未验证，一般不用）\n待机状态依次按屏显、5、音量+、电源进工程模式，只看不改参数。"},
+         "方法一 · 连点内部版本号（最常用）\n设置 → 设备偏好设置 → 关于 → 光标停在「内部版本号/Build」连按确认键 7 次（别点安卓版本）→ 返回出现开发者选项 → 打开「USB 调试/ADB 调试/网络调试」。老系统再到安全和限制打开未知来源。\n\n方法二 · Google TV 新机型\n设置 → 系统 → 关于 → 「Android TV OS 版本」连点 7 次 → 开发者选项开调试。安卓 11+ 只有无线调试的：开无线调试 → 配对码配对，需先电脑配对再 adb tcpip 5555，盒子管家 才能直连。\n\n方法三 · 工程模式（老机型，未验证，一般不用）\n待机状态依次按屏显、5、音量+、电源进工程模式，只看不改参数。"},
         {"三星","Samsung · Tizen 系统",
-         "先说结论\n三星电视是 Tizen 系统，不是安卓，没有 ADB，NetTool 连不上，也装不了安卓 APK。工程模式（待机按显示、项目、静音、电源）是维修菜单，不要进去改参数。\n\n能做的\n装应用走三星应用商店；关广告在设置 → 常规 → 隐私/广告相关选项里找（型号不同位置不同）。想用安卓应用需外接安卓盒子。"},
+         "先说结论\n三星电视是 Tizen 系统，不是安卓，没有 ADB，盒子管家 连不上，也装不了安卓 APK。工程模式（待机按显示、项目、静音、电源）是维修菜单，不要进去改参数。\n\n能做的\n装应用走三星应用商店；关广告在设置 → 常规 → 隐私/广告相关选项里找（型号不同位置不同）。想用安卓应用需外接安卓盒子。"},
         {"LG","LG · webOS 系统",
-         "先说结论\nLG 电视是 webOS 系统，不是安卓，没有 ADB，NetTool 连不上，也装不了安卓 APK。开发者模式是给 webOS 应用开发用的，和安卓 ADB 不是一回事。\n\n能做的\n装应用走 LG Content Store；想用安卓应用需外接安卓盒子。"},
+         "先说结论\nLG 电视是 webOS 系统，不是安卓，没有 ADB，盒子管家 连不上，也装不了安卓 APK。开发者模式是给 webOS 应用开发用的，和安卓 ADB 不是一回事。\n\n能做的\n装应用走 LG Content Store；想用安卓应用需外接安卓盒子。"},
         {"飞利浦","Philips · TP Vision",
          "方法一 · 原生安卓/Google TV 机型（先试）\n设置 → 设备偏好设置/系统 → 关于 → 内部版本号连点 7 次 → 开发者选项 → 打开 USB/网络调试。\n\n方法二 · 国行老机型工厂模式（网友汇总，未验证）\n设置 → 关于本机 → 本机信息 → 本机展示，在此页依次按「上、上、下、下、左、右、左、右」进工厂模式 → 通用设置/高级设置 → ADB 开关打开。部分机型高级设置密码 123456；40K1Y 等机型找 Adbd Enable 改为 1。\n\n注意\n飞利浦 SAPHI/Titan 系统机型不是安卓，不开放 ADB。先确认设置里有没有安卓版本号再试。"},
         {"微鲸","微鲸电视",
@@ -5072,8 +5733,8 @@ public class MainActivity extends Activity {
     }
     // 二级页：只列品牌（括号里是方法数），点品牌进三级详情页
     private void adbGuidePage(){
-        LinearLayout c=subCol("开启 ADB","ADB GUIDE · 各品牌方法",null,null);
-        c.addView(infoCard("先选你的电视品牌，进去按方法逐个试；方法不对就返回这一页换品牌/换方法。打开 ADB 后回连接页填电视 IP、端口 5555 连接，第一次连接电视上会弹授权确认，点「允许」并勾选始终允许。工厂菜单是维修入口，只改 ADB 一项，别动其他参数。标「未验证」的方法来自网友汇总，机型差异大，以电视实际菜单为准。",0xFFE8EEFF,0xFF33507A));
+        LinearLayout c=subCol("开启调试通道","各品牌开启方法",null,null);
+        c.addView(infoCard("调试通道就是电视菜单里写的 ADB（电视上就这么显示，下面教程保留原名方便对照）。先选你的电视品牌，进去按方法逐个试；方法不对就返回这一页换品牌/换方法。打开后回连接页填电视 IP、端口 5555 连接，第一次连接电视上会弹授权确认，点「允许」并勾选始终允许。工厂菜单是维修入口，只改这一项，别动其他参数。标「未验证」的方法来自网友汇总，机型差异大，以电视实际菜单为准。",0xFFE3EEFF,0xFF3A3F47));
         LinearLayout grid=new LinearLayout(this); grid.setOrientation(LinearLayout.VERTICAL);
         for(int r=0;r<ADB_BRANDS.length;r+=2){
             LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
@@ -5091,13 +5752,13 @@ public class MainActivity extends Activity {
             grid.addView(row,margins(new LinearLayout.LayoutParams(-1,-2),r==0?16:10,0));
         }
         c.addView(grid);
-        c.addView(infoCard("连不上先检查：电视和手机在同一局域网、电视 IP 没变、ADB 开关还开着（部分机型重启/待机后自动关，要重开）。用完建议关掉 ADB 调试。",CARD,MUTED),
+        c.addView(infoCard("连不上先检查：电视和手机在同一局域网、电视 IP 没变、调试通道 开关还开着（部分机型重启/待机后自动关，要重开）。用完建议关掉 调试通道。",CARD,MUTED),
             margins(new LinearLayout.LayoutParams(-1,-2),14,0));
         showSubScroll(c);
     }
     // 三级页：某品牌全部方法分段列举；左上返回/系统返回键都回品牌列表
     private void adbBrandPage(final int idx){
-        LinearLayout c=subCol(ADB_BRANDS[idx][0]+" 开启 ADB",ADB_BRANDS[idx][1],null,null);
+        LinearLayout c=subCol(ADB_BRANDS[idx][0]+" 开启调试通道",ADB_BRANDS[idx][1],null,null);
         String[] secs=ADB_BRANDS[idx][2].split("\n\n");
         for(int i=0;i<secs.length;i++){
             LinearLayout card=whiteCard();
@@ -5120,6 +5781,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onDestroy(){
         handler.removeCallbacks(adbKeepalive); guardOn=false; handler.removeCallbacks(guardTick);
+        adbWanted=false; releaseAdbLocks();
         if(telnet!=null)telnet.close(); if(adb!=null)adb.close(); super.onDestroy();
     }
 }

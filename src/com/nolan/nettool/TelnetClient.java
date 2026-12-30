@@ -9,7 +9,7 @@ import java.net.*;
 public final class TelnetClient {
     public interface Listener{ void onData(String s); void onClosed(String why); }
     public interface StateListener{ void onState(String s); }
-    public static final String NO_RESPONSE="端口无响应，疑似未开Telnet或被代理拦截";
+    public static final String NO_RESPONSE="端口无响应，疑似未开唤醒通道或被代理拦截";
     static final int FIRST_WAIT_MS=3000, PROBE_WAIT_MS=2000;
 
     private Socket socket; private InputStream in; private OutputStream out;
@@ -57,7 +57,7 @@ public final class TelnetClient {
     public void connect(final String host,final int port) throws Exception{
         state("连接中");
         socket=new Socket(); socket.connect(new InetSocketAddress(host,port),8000);
-        socket.setTcpNoDelay(true);
+        socket.setTcpNoDelay(true); socket.setKeepAlive(true);
         connectVerified(socket.getInputStream(),socket.getOutputStream(),FIRST_WAIT_MS,PROBE_WAIT_MS);
     }
 

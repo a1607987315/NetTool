@@ -459,6 +459,41 @@ public class TestMain{
             assertTrue(out5.contains("MBAO2V2")&&connCount[0]==2,"CLSE-before-OKAY reconnect resend: "+out5.trim());
             c5.close();
         }
+        // --- ADB supervisor: failed reconnect keeps target, next retry succeeds ---
+        {
+            final int[] connCount={0};
+            AdbClient c6=new AdbClient(kp,new AdbClient.Listener(){public void onLog(String x){System.out.println("[supervisor] "+x);}});
+            c6.setConnector(new AdbClient.Connector(){
+                public AdbClient.Conn open(String host,int port) throws Exception{
+                    final int n=++connCount[0];
+                    if(n==2) throw new java.net.ConnectException("Connection refused (adbd restarting)");
+                    final PipedInputStream sIn=new PipedInputStream(65536);
+                    final PipedOutputStream cOut=new PipedOutputStream(sIn);
+                    final PipedInputStream cIn=new PipedInputStream(65536);
+                    final PipedOutputStream sOut=new PipedOutputStream(cIn);
+                    Thread srv=new Thread(new Runnable(){public void run(){
+                        try{
+                            readMsg(sIn);
+                            sOut.write(AdbClient.buildMessage(AdbClient.CMD_CNXN,0x01000000,4096,
+                                "device::\0".getBytes("UTF-8")));sOut.flush();
+                            if(n==1){ Thread.sleep(100); sOut.close(); cOut.close(); }
+                        }catch(Throwable e){e.printStackTrace();}
+                    }}); srv.setDaemon(true); srv.start();
+                    return new AdbClient.Conn(cIn,cOut,null);
+                }});
+            c6.connect("192.168.100.90",5555,60000,false);
+            assertTrue(c6.connected,"supervisor-test initial connected");
+            c6.forceDead("adbd 重启");
+            assertTrue(!c6.connected&&c6.host()!=null,"forceDead keeps target");
+            boolean threw=false;
+            try{ c6.reconnectIfIdle(); }catch(Exception e){ threw=true; }
+            assertTrue(threw&&!c6.connected,"reconnect during adbd restart fails");
+            assertTrue(c6.host()!=null,"failed reconnect keeps target for next retry");
+            assertTrue(c6.reconnectIfIdle()&&c6.connected&&connCount[0]==3,
+                "supervisor retry reconnects once adbd is back");
+            c6.close();
+            assertTrue(c6.host()==null,"explicit close forgets target");
+        }
         // --- HttpPush: command, scoring, ok-check, serve via pipes ---
         {
             String dlCmd=HttpPush.downloadCommand("http://192.168.100.90:12345/ab12/app.apk","/data/local/tmp/app.apk");
